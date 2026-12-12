@@ -1,0 +1,980 @@
+#!/usr/bin/env python3
+"""
+voidbloom - audio-reactive particle visualizer for the terminal.
+
+Nine effects, one engine. Colors come from your terminal's own palette
+(ANSI 0-15), so whatever theme you run is the theme voidbloom wears.
+Press `c` for the truecolor "moon" gradient.
+
+    voidbloom            # capture whatever is playing (PipeWire / PulseAudio)
+    voidbloom --demo     # built-in synthetic track, no audio needed
+
+The screen is 100% visualizer by default. Press `h` (or `?`) to show the
+status line and key hints; press it again to give the row back to the effect.
+
+keys:  space/->  next effect     <-  previous      1-9  jump to effect
+       c  color preset    a  auto-cycle on beats    +/-  sensitivity
+       h  show/hide status line                      q  quit
+"""
+import argparse
+import atexit
+import collections
+import math
+import os
+import select
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+import numpy as np
+
+RATE = 44100
+FFT_N = 2048
+NBANDS = 128
+rng = np.random.default_rng()
+
+# --------------------------------------------------------------------------
+# audio capture
+# --------------------------------------------------------------------------
+
+
+class Ring:
+    def __init__(self, n=8192):
+        self.n = n
+        self.buf = np.zeros(n, np.float32)
+        self.lock = threading.Lock()
+
+    def push(self, x):
+        k = len(x)
+        if not k:
+            return
+        with self.lock:
+            if k >= self.n:
+                self.buf[:] = x[-self.n:]
+            else:
+                self.buf = np.roll(self.buf, -k)
+                self.buf[-k:] = x
+
+    def latest(self, m):
+        with self.lock:
+            return self.buf[-m:].copy()
+
+
+class ParecSource(threading.Thread):
+    """Reads raw PCM from `parec` (works on PulseAudio and PipeWire-pulse)."""
+
+    def __init__(self, ring, source=None):
+        super().__init__(daemon=True)
+        self.ring = ring
+        dev = source or "@DEFAULT_MONITOR@"
+        cmd = ["parec", "--format=s16le", f"--rate={RATE}", "--channels=2",
+               "--latency-msec=20", "-d", dev]
+        self.p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, bufsize=0)
+        atexit.register(self.stop)
+
+    def run(self):
+        while True:
+            data = self.p.stdout.read(4096)
+            if not data:
+                break
+            n = len(data) // 4 * 4
+            s = np.frombuffer(data[:n], np.int16).reshape(-1, 2)
+            self.ring.push(s.mean(axis=1).astype(np.float32) / 32768.0)
+
+    def stop(self):
+        try:
+            self.p.terminate()
+        except Exception:
+            pass
+
+
+def demo_synth(pos, n, bpm=124.0):
+    """A little synthetic dark-synth loop: kick, bass, hats, clap, arp, pad."""
+    t = (pos + np.arange(n)) / RATE
+    spb = 60.0 / bpm
+    beat = t / spb
+    tb = (beat % 1.0) * spb
+    s16 = ((beat * 4) % 1.0) * spb / 4
+    step = (beat * 4).astype(int) % 16
+    bar = (beat // 4).astype(int) % 4
+    ph = 2 * np.pi * (48 * tb + 90 * (1 - np.exp(-tb * 28)) / 28)
+    kick = np.sin(ph) * np.exp(-tb * 7.5) * 0.9
+    gate = np.array([1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1])[step]
+    root = np.array([55.0, 55.0, 65.41, 49.0])[bar] * np.where(step % 4 == 3, 2.0, 1.0)
+    bp = 2 * np.pi * root * t
+    bass = (np.sin(bp) + 0.4 * np.sin(2 * bp) + 0.15 * np.sign(np.sin(bp))) \
+        * gate * np.exp(-s16 * 12) * 0.30 * (1 - np.exp(-tb * 7))
+    noise = rng.standard_normal(n)
+    toff = ((beat + 0.5) % 1.0) * spb
+    hat = np.diff(noise, prepend=0) * np.exp(-toff * 55) * 0.20
+    clap = noise * np.exp(-tb * 22) * (((beat // 1).astype(int) % 2) == 1) * 0.18
+    scale = np.array([0, 3, 7, 10, 12, 15, 19, 15])
+    note = scale[(beat * 4).astype(int) % 8] + ((beat // 16).astype(int) % 2) * 5
+    ap = 2 * np.pi * 220 * 2 ** (note / 12) * t
+    arp = (np.sin(ap) + 0.5 * np.sin(2 * ap) + 0.25 * np.sin(3 * ap)) \
+        * np.exp(-s16 * 9) * 0.10
+    pad = sum(np.sin(2 * np.pi * f * t) for f in (220, 261.6, 329.6, 392)) * 0.025 \
+        * (0.6 + 0.4 * np.sin(2 * np.pi * t / (spb * 8)))
+    out = np.tanh((kick + bass + hat + clap + arp + pad) * 1.2) * 0.8
+    return out.astype(np.float32)
+
+
+class DemoSource(threading.Thread):
+    def __init__(self, ring):
+        super().__init__(daemon=True)
+        self.ring = ring
+
+    def run(self):
+        t0, pos = time.perf_counter(), 0
+        while True:
+            need = int((time.perf_counter() - t0) * RATE) - pos
+            if need >= 512:
+                self.ring.push(demo_synth(pos, need))
+                pos += need
+            time.sleep(0.004)
+
+
+# --------------------------------------------------------------------------
+# analysis
+# --------------------------------------------------------------------------
+
+
+class Analyzer:
+    def __init__(self, ring):
+        self.ring = ring
+        self.win = np.hanning(FFT_N).astype(np.float32)
+        self.freqs = np.fft.rfftfreq(FFT_N, 1 / RATE)
+        edges = np.logspace(np.log10(35), np.log10(16000), NBANDS + 1)
+        bins = edges / (RATE / FFT_N)
+        lo = np.clip(np.floor(bins[:-1]).astype(int), 1, len(self.freqs) - 3)
+        hi = np.clip(np.floor(bins[1:]).astype(int), 2, len(self.freqs) - 1)
+        self.lo, self.hi = lo, np.maximum(hi, lo + 1)
+        self.cent = np.sqrt(edges[:-1] * edges[1:])
+        self.tilt = np.clip((self.cent / 300.0) ** 0.30, 0.6, 3.0)
+        self.m_bass = (self.freqs >= 40) & (self.freqs < 150)
+        self.m_mid = (self.freqs >= 300) & (self.freqs < 3000)
+        self.m_hi = (self.freqs >= 6000) & (self.freqs < 16000)
+        self.nb = NBANDS
+        self.v = np.zeros(NBANDS, np.float32)
+        self.ref = 0.02
+        self.sens = 1.0
+        self.bass = self.mid = self.treb = self.level = 0.0
+        self.beat = 0.0
+        self.beat_env = 0.0
+        self.hist = collections.deque(maxlen=50)
+        self.prev_eb = 0.0
+        self.last_beat = -9.0
+        self.beats = 0
+        self.wave = np.zeros(1024, np.float32)
+        self.wref = 0.1
+
+    def resample(self, n):
+        return np.interp(np.linspace(0, self.nb - 1, n), np.arange(self.nb), self.v)
+
+    def update(self, dt, t):
+        x = self.ring.latest(FFT_N)
+        spec = np.abs(np.fft.rfft(x * self.win)) / (FFT_N / 4)
+        cs = np.concatenate(([0.0], np.cumsum(spec)))
+        mean = (cs[self.hi] - cs[self.lo]) / (self.hi - self.lo)
+        interp = np.interp(self.cent, self.freqs, spec)
+        band = np.where(self.hi - self.lo <= 1, interp, mean) * self.tilt
+        self.ref = max(self.ref * math.exp(-dt / 6.0), float(band.max()), 0.004)
+        v = np.log10(1 + band / self.ref * 40 * self.sens) / math.log10(41)
+        v = np.clip(v, 0, 1)
+        a = np.where(v > self.v, 1 - math.exp(-dt / 0.02), 1 - math.exp(-dt / 0.14))
+        self.v += ((v - self.v) * a).astype(np.float32)
+
+        def energy(m):
+            return float(np.clip(spec[m].mean() / self.ref * self.sens, 0, 1.5))
+
+        eb, em, eh = energy(self.m_bass), energy(self.m_mid), energy(self.m_hi)
+        k_up, k_dn = 1 - math.exp(-dt / 0.03), 1 - math.exp(-dt / 0.2)
+        for name, e in (("bass", eb), ("mid", em), ("treb", eh)):
+            cur = getattr(self, name)
+            setattr(self, name, cur + (e - cur) * (k_up if e > cur else k_dn))
+        self.level = float(self.v.mean() * 1.6)
+        self.level = min(self.level, 1.0)
+
+        # beat detection on bass energy
+        self.beat = 0.0
+        avg = sum(self.hist) / len(self.hist) if self.hist else 0.0
+        if (eb > avg * 1.3 + 0.06 and eb > self.prev_eb
+                and t - self.last_beat > 0.20):
+            self.beat = float(np.clip((eb - avg) / (avg + 0.15) + 0.35, 0.35, 1.0))
+            self.last_beat = t
+            self.beats += 1
+        self.beat_env = max(self.beat_env * math.exp(-dt / 0.20), self.beat)
+        self.hist.append(eb)
+        self.prev_eb = eb
+
+        w = self.ring.latest(1024)
+        self.wref = max(self.wref * math.exp(-dt / 4.0), float(np.abs(w).max()), 0.02)
+        self.wave = w / self.wref
+
+
+# --------------------------------------------------------------------------
+# canvas + effects
+# --------------------------------------------------------------------------
+
+
+class Canvas:
+    """Float intensity grid. Each terminal cell holds 2 vertical sub-pixels."""
+
+    def __init__(self, W, H):
+        self.W, self.H = W, H
+        self.a = np.zeros((H, W), np.float32)
+
+    def fade(self, f, dt):
+        self.a *= f ** (dt * 60.0)
+
+    def plot(self, x, y, v, glow=0.0):
+        xi = np.floor(x).astype(np.int32)
+        yi = np.floor(y).astype(np.int32)
+        v = np.broadcast_to(np.asarray(v, np.float32), xi.shape)
+        self._put(xi, yi, v)
+        if glow:
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                self._put(xi + dx, yi + dy, v * glow)
+
+    def _put(self, xi, yi, v):
+        m = (xi >= 0) & (xi < self.W) & (yi >= 0) & (yi < self.H)
+        xi, yi, v = xi[m], yi[m], v[m]
+        self.a[yi, xi] = np.maximum(self.a[yi, xi], v)
+
+    def segs(self, x0, y0, x1, y1, v0, v1, n=10, glow=0.0):
+        t = np.linspace(0, 1, n, dtype=np.float32)[None, :]
+        X = x0[:, None] + (x1 - x0)[:, None] * t
+        Y = y0[:, None] + (y1 - y0)[:, None] * t
+        V = v0[:, None] + (v1 - v0)[:, None] * t
+        self.plot(X.ravel(), Y.ravel(), V.ravel(), glow)
+
+
+class Particles:
+    def __init__(self, cap=4000):
+        self.p = np.zeros((0, 6), np.float32)
+        self.cap = cap
+
+    def add(self, x, y, vx, vy, life):
+        if len(x) == 0:
+            return
+        new = np.stack([x, y, vx, vy, life, life], 1).astype(np.float32)
+        self.p = np.vstack([self.p, new])[-self.cap:]
+
+    def step(self, dt, gy=0.0, drag=0.0):
+        p = self.p
+        if not len(p):
+            return
+        p[:, 3] += gy * dt
+        if drag:
+            f = math.exp(-drag * dt)
+            p[:, 2] *= f
+            p[:, 3] *= f
+        p[:, 0] += p[:, 2] * dt
+        p[:, 1] += p[:, 3] * dt
+        p[:, 4] -= dt
+        self.p = p[p[:, 4] > 0]
+
+    def draw(self, cv, gain=1.0, power=0.8, glow=0.35):
+        p = self.p
+        if len(p):
+            cv.plot(p[:, 0], p[:, 1], np.clip((p[:, 4] / p[:, 5]) ** power * gain, 0, 1), glow)
+
+
+class Mode:
+    name = "?"
+    decay = 0.8
+
+    def __init__(self, W, H):
+        self.W, self.H = W, H
+        self.yy, self.xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        self.reset()
+
+    def reset(self):
+        pass
+
+    def draw(self, cv, A, dt, t):
+        pass
+
+
+class Spectre(Mode):
+    name = "SPECTRE"
+    decay = 0.55
+
+    def reset(self):
+        self.caps = np.zeros(self.W // 2 + 2, np.float32)
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        nh = max(W // 4, 1)
+        half = A.resample(nh)
+        v = np.concatenate([half[::-1], half])          # lows meet in the middle
+        n = len(v)
+        hp = np.clip(v * (1 + 0.15 * A.beat_env), 0, 1) * H * 0.96
+        fromb = (H - 1 - np.arange(H, dtype=np.float32))[:, None]
+        x0 = (W - 2 * n) // 2
+        cols = x0 + 2 * np.arange(n)
+        mask = fromb < hp[None, :]
+        val = np.where(mask, 0.16 + 0.84 * (fromb / H) ** 0.9, 0)
+        val = np.minimum(val * (1 + 0.25 * A.beat_env), 1)
+        sl = slice(x0, x0 + 2 * n, 2)
+        cv.a[:, sl] = np.maximum(cv.a[:, sl], val)
+        self.caps[:n] = np.maximum(self.caps[:n] - dt * H * 0.35, hp)
+        capy = H - 1 - np.clip(self.caps[:n], 0, H - 1)
+        cv.plot(cols.astype(np.float32), capy, 1.0)
+
+
+class Eclipse(Mode):
+    name = "ECLIPSE"
+    decay = 0.80
+
+    def reset(self):
+        tex = rng.random((48, 48)).astype(np.float32)
+        for _ in range(4):
+            tex = (tex + np.roll(tex, 1, 0) + np.roll(tex, -1, 0)
+                   + np.roll(tex, 1, 1) + np.roll(tex, -1, 1)) / 5
+        tex = (tex - tex.min()) / (tex.max() - tex.min() + 1e-6)
+        self.tex = tex
+        self.parts = Particles(3000)
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        cx, cy = W / 2, H / 2
+        m = min(W, H)
+        R0 = m * 0.17 * (1 + 0.28 * A.bass + 0.18 * A.beat_env)
+        d = np.hypot(self.xx - cx, self.yy - cy)
+        core = np.clip((R0 - d) / 2.5 + 0.5, 0, 1)
+        u = np.clip(((self.xx - cx) / (2 * R0) + 0.5) * 47, 0, 47).astype(int)
+        w = np.clip(((self.yy - cy) / (2 * R0) + 0.5) * 47, 0, 47).astype(int)
+        core = core * (0.50 + 0.38 * self.tex[w, u] + 0.20 * A.bass)
+        halo = np.exp(-np.clip(d - R0, 0, None) / (R0 * 0.55)) * 0.42 * (0.35 + A.level)
+        halo = np.where(d > R0, halo, 0)
+        cv.a = np.maximum(cv.a, core + halo)
+
+        ns = 60
+        v = A.resample(ns)
+        v = np.concatenate([v, v[::-1]])
+        ang = np.arange(2 * ns) * (2 * math.pi / (2 * ns)) + t * 0.08
+        r1 = R0 * 1.22
+        rmax = max(m * 0.44 - r1, 2.0)
+        r2 = r1 + v * rmax
+        cs, sn = np.cos(ang), np.sin(ang)
+        cv.segs(cx + cs * r1, cy + sn * r1, cx + cs * r2, cy + sn * r2,
+                np.full_like(v, 0.30), 0.35 + 0.65 * v, n=18)
+        th = np.linspace(0, 2 * math.pi, 400, dtype=np.float32)
+        cv.plot(cx + np.cos(th) * r1, cy + np.sin(th) * r1, 0.4)
+
+        P = self.parts
+        if A.beat:
+            n = int(18 + 55 * A.beat)
+            a = rng.uniform(0, 2 * math.pi, n)
+            sp = rng.uniform(25, 95, n) * (1 + A.beat)
+            P.add(cx + np.cos(a) * r1, cy + np.sin(a) * r1,
+                  np.cos(a) * sp, np.sin(a) * sp, rng.uniform(1.0, 2.4, n))
+        n = rng.poisson(A.level * 40 * dt)
+        if n:
+            a = rng.uniform(0, 2 * math.pi, n)
+            sp = rng.uniform(10, 45, n)
+            P.add(cx + np.cos(a) * r1, cy + np.sin(a) * r1,
+                  np.cos(a) * sp - np.sin(a) * 12, np.sin(a) * sp + np.cos(a) * 12,
+                  rng.uniform(1.0, 2.2, n))
+        P.step(dt, drag=0.5)
+        P.draw(cv, glow=0.18)
+
+
+class Cinders(Mode):
+    name = "CINDERS"
+    decay = 0.80
+
+    def reset(self):
+        self.parts = Particles(2200)
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        P = self.parts
+        nb = max(W // 2, 1)
+        v = A.resample(nb)
+        emit = np.flatnonzero(rng.random(nb) < v ** 2.2 * dt * 20)
+        if len(emit):
+            n = len(emit)
+            x = emit * 2.0 + rng.random(n) * 2
+            sp = 28 + v[emit] * 110 + A.level * 40 + rng.random(n) * 40
+            P.add(x, np.full(n, H - 1.0), rng.normal(0, 7, n), -sp,
+                  rng.uniform(0.8, 1.9, n))
+        if A.beat:
+            n = int(60 * A.beat)
+            a = rng.normal(-math.pi / 2, 0.55, n)
+            sp = rng.uniform(55, 175, n) * (0.6 + A.beat)
+            P.add(W / 2 + rng.normal(0, W * 0.12, n), np.full(n, H - 1.0),
+                  np.cos(a) * sp, np.sin(a) * sp, rng.uniform(1.0, 2.0, n))
+        if len(P.p):
+            P.p[:, 2] += np.sin(P.p[:, 1] * 0.12 + t * 2.2) * dt * 26
+        P.step(dt, gy=38, drag=0.35)
+        P.draw(cv, gain=1.0, power=0.7, glow=0.18)
+
+
+class Slipstream(Mode):
+    name = "SLIPSTREAM"
+    decay = 0.62
+
+    def reset(self):
+        n = 360
+        self.sx = rng.uniform(-1, 1, n).astype(np.float32)
+        self.sy = rng.uniform(-1, 1, n).astype(np.float32)
+        self.sz = rng.uniform(0.05, 1, n).astype(np.float32)
+        self.kick = 0.0
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        cx, cy = W / 2, H / 2
+        self.kick = max(self.kick * math.exp(-dt / 0.45), A.beat * 2.6)
+        speed = 0.16 + A.level * 0.75 + self.kick
+        ang = (A.mid * 0.7 + 0.05) * dt
+        c, s = math.cos(ang), math.sin(ang)
+        x, y = self.sx * c - self.sy * s, self.sx * s + self.sy * c
+        self.sx, self.sy = x, y
+        self.sz -= speed * dt
+        dead = (self.sz < 0.035)
+        k = int(dead.sum())
+        if k:
+            self.sx[dead] = rng.uniform(-1, 1, k)
+            self.sy[dead] = rng.uniform(-1, 1, k)
+            self.sz[dead] = 1.0
+        f = max(W, H) * 0.30
+        z = self.sz
+        zp = np.minimum(z + speed * 0.055 + 0.01, 1.6)
+        x1, y1 = cx + self.sx / z * f * 0.5, cy + self.sy / z * f * 0.5
+        x0, y0 = cx + self.sx / zp * f * 0.5, cy + self.sy / zp * f * 0.5
+        near = np.clip(1 - z, 0, 1)
+        v1 = np.clip(0.12 + near * 0.95, 0, 1)
+        cv.segs(x0, y0, x1, y1, v1 * 0.15, v1, n=9)
+        if A.beat_env > 0.05:
+            th = np.linspace(0, 2 * math.pi, 260, dtype=np.float32)
+            r = min(W, H) * (0.10 + 0.25 * (1 - A.beat_env))
+            cv.plot(cx + np.cos(th) * r, cy + np.sin(th) * r, 0.7 * A.beat_env)
+
+
+class Stormfront(Mode):
+    name = "STORMFRONT"
+    decay = 0.68
+
+    def reset(self):
+        n = max(self.W * 2, 60)
+        self.dx = rng.uniform(0, self.W, n).astype(np.float32)
+        self.dy = rng.uniform(0, self.H, n).astype(np.float32)
+        self.sp = rng.uniform(90, 230, n).astype(np.float32)
+        self.th = rng.random(n).astype(np.float32)
+        self.flash = 0.0
+        self.bolt = None
+        self.bolt_life = 0.0
+        self.last_bolt = -9.0
+
+    def make_bolt(self):
+        W, H = self.W, self.H
+        pts, x, y = [], rng.uniform(W * 0.2, W * 0.8), 0.0
+        while y < H * 0.82:
+            pts.append((x, y))
+            if rng.random() < 0.10:
+                bx, by, dirx = x, y, rng.choice([-1, 1])
+                for _ in range(int(rng.integers(6, 18))):
+                    bx += dirx * rng.uniform(0.5, 2.5)
+                    by += rng.uniform(1, 3)
+                    pts.append((bx, by))
+            y += rng.uniform(1.5, 3.5)
+            x += rng.normal(0, 2.6)
+        return np.array(pts, np.float32)
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        top = max(int(H * 0.45), 2)
+        yy, xx = self.yy[:top], self.xx[:top]
+        cloud = (0.5 + 0.5 * np.sin(xx * 0.09 + t * 0.35 + np.sin(yy * 0.21 + t * 0.5) * 1.5)) \
+            * (0.5 + 0.5 * np.sin(yy * 0.17 - xx * 0.04 + t * 0.2)) \
+            * (0.6 + 0.4 * np.sin(xx * 0.23 - t * 0.6 + yy * 0.11))
+        cloud = cloud ** 1.6
+        fade = np.clip(1 - yy / top, 0, 1) ** 1.4
+        cv.a[:top] = np.maximum(cv.a[:top], cloud * fade * (0.10 + 0.30 * A.bass + 0.12 * A.level))
+
+        self.dy += self.sp * dt
+        self.dx -= self.sp * 0.22 * dt
+        out = self.dy > H
+        k = int(out.sum())
+        if k:
+            self.dy[out] = rng.uniform(-8, 0, k)
+            self.dx[out] = rng.uniform(0, W * 1.3, k)
+        self.dx %= W
+        vis = self.th < (0.22 + A.level * 0.9 + A.treb * 0.3)
+        L = 3 + self.sp[vis] * 0.028
+        x1, y1 = self.dx[vis], self.dy[vis]
+        cv.segs(x1 + L * 0.22, y1 - L, x1, y1, np.full(len(x1), 0.18, np.float32),
+                0.30 + self.sp[vis] / 520, n=5)
+
+        if A.beat > 0.5 and t - self.last_bolt > 0.7 and rng.random() < 0.75:
+            self.bolt, self.bolt_life, self.flash = self.make_bolt(), 1.0, 1.0
+            self.last_bolt = t
+        self.flash *= math.exp(-dt / 0.10)
+        self.bolt_life *= math.exp(-dt / 0.20)
+        if self.bolt is not None and self.bolt_life > 0.04:
+            b = self.bolt
+            cv.plot(b[:, 0], b[:, 1], min(1.0, self.bolt_life * 1.1), glow=0.45)
+        if self.flash > 0.03:
+            cv.a = np.maximum(cv.a, self.flash * 0.26)
+
+
+class Halo(Mode):
+    name = "HALO"
+    decay = 0.84
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        cx, cy = W / 2, H / 2
+        R0 = min(W, H) * 0.30 * (1 + 0.14 * A.bass + 0.10 * A.beat_env)
+        N = 720
+        w = np.interp(np.linspace(0, 1023, N), np.arange(1024), A.wave)
+        w = np.convolve(w, np.ones(5) / 5, mode="same")
+        th = np.linspace(0, 2 * math.pi, N, dtype=np.float32) + t * 0.15
+        r = R0 * (1 + 0.55 * np.clip(w, -1.2, 1.2))
+        inten = np.clip(0.50 + 0.55 * np.abs(w) + 0.25 * A.beat_env, 0, 1)
+        cv.plot(cx + np.cos(th) * r, cy + np.sin(th) * r, inten, glow=0.4)
+
+        v = A.resample(90)
+        v = np.concatenate([v, v[::-1]])
+        v2 = np.interp(np.linspace(0, len(v) - 1, N), np.arange(len(v)), v)
+        th2 = np.linspace(0, 2 * math.pi, N, dtype=np.float32) - t * 0.25
+        r2 = R0 * 0.45 * (1 + 1.2 * v2)
+        cv.plot(cx + np.cos(th2) * r2, cy + np.sin(th2) * r2, 0.35 + 0.65 * v2, glow=0.3)
+
+        d = np.hypot(self.xx - cx, self.yy - cy)
+        rc = R0 * 0.10 * (1 + 1.4 * A.bass + A.beat_env)
+        cv.a = np.maximum(cv.a, np.clip((rc - d) / 2 + 0.5, 0, 1) * (0.55 + 0.45 * A.beat_env))
+
+
+class Aurora(Mode):
+    name = "AURORA"
+    decay = 0.70
+
+    def reset(self):
+        self.sx = rng.uniform(0, self.W, 70).astype(np.float32)
+        self.sy = rng.uniform(0, self.H * 0.55, 70).astype(np.float32)
+        self.sp = rng.uniform(0, 6.28, 70).astype(np.float32)
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        x = self.xx[0]
+        v = A.resample(W)
+        yy = self.yy
+        for ph, amp, gain, drop in ((0.0, 1.0, 1.0, 0.0), (2.1, 0.8, 0.55, 0.10)):
+            edge = (H * 0.34 + H * 0.13 * np.sin(x * 0.045 + t * 0.55 + ph)
+                    + H * 0.07 * np.sin(x * 0.11 - t * 0.8 + 1.3 + ph)
+                    + H * 0.04 * np.sin(x * 0.021 + t * 0.2))
+            edge = edge - A.bass * H * 0.08 * amp + drop * H
+            length = H * (0.10 + 0.28 * v) * amp
+            d = yy - edge[None, :]
+            inten = np.where(d >= 0, np.exp(-d / (length[None, :] * 0.5 + 1e-3)),
+                             np.exp(d / (H * 0.025)))
+            shimmer = 0.62 + 0.38 * np.sin(x * 0.85 + t * 2.6 + np.sin(x * 0.13 + t * 0.4) * 4.0)
+            inten = inten * shimmer[None, :] * gain \
+                * (0.30 + 0.55 * A.level + 0.35 * A.beat_env + 0.35 * v[None, :])
+            cv.a = np.maximum(cv.a, np.clip(inten, 0, 1))
+        cv.plot(self.sx, self.sy, 0.25 + 0.25 * np.sin(t * 2 + self.sp))
+
+
+class Vortex(Mode):
+    name = "VORTEX"
+    decay = 0.78
+
+    def reset(self):
+        n = 1100
+        arm = rng.integers(0, 3, n)
+        self.rn = (rng.random(n) ** 1.4 * 0.98 + 0.02).astype(np.float32)
+        self.th0 = (arm * (2 * math.pi / 3) + 5.0 * self.rn
+                    + rng.normal(0, 1, n) * (0.12 + 0.25 * self.rn)).astype(np.float32)
+        self.band = (self.rn * (NBANDS - 1)).astype(int)
+        self.phi = 0.0
+        self.shock = -1.0
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        cx, cy = W / 2, H / 2
+        R = min(W, H * 1.6) * 0.46
+        self.phi += dt * (0.18 + A.level * 1.9 + A.beat_env * 1.2)
+        if A.beat:
+            self.shock = 0.0
+        if self.shock >= 0:
+            self.shock += dt * 1.6
+            if self.shock > 1.15:
+                self.shock = -1.0
+        rr = self.rn * (1 + 0.22 * A.bass + 0.25 * A.beat_env * (1 - self.rn))
+        th = self.th0 + self.phi
+        x = cx + np.cos(th) * rr * R
+        y = cy + np.sin(th) * rr * R * 0.58
+        b = A.v[self.band]
+        bright = (0.25 + 0.75 * b) * (1 - 0.55 * self.rn)
+        if self.shock >= 0:
+            bright = bright + np.exp(-((self.rn - self.shock) / 0.06) ** 2) * 0.8
+        cv.plot(x, y, np.clip(bright, 0, 1), glow=0.30)
+        d = np.hypot(self.xx - cx, (self.yy - cy) / 0.58)
+        rc = R * 0.05 * (1 + 2.0 * A.bass + A.beat_env)
+        cv.a = np.maximum(cv.a, np.clip((rc - d) / 2 + 0.5, 0, 1) * (0.6 + 0.4 * A.beat_env))
+
+
+class Datafall(Mode):
+    name = "DATAFALL"
+    decay = 0.60
+
+    def reset(self):
+        n = max(self.W // 2, 1)
+        self.n = n
+        self.active = np.zeros(n, bool)
+        self.head = np.zeros(n, np.float32)
+        self.spd = np.zeros(n, np.float32)
+        self.ln = np.zeros(n, np.float32)
+
+    def draw(self, cv, A, dt, t):
+        H, n = self.H, self.n
+        v = A.resample(n).astype(np.float32)
+        wake = (~self.active) & (rng.random(n) < (0.14 + v * 9.0) * dt)
+        if A.beat:
+            wake |= (~self.active) & (rng.random(n) < 0.45 * A.beat)
+        k = int(wake.sum())
+        if k:
+            self.active[wake] = True
+            self.head[wake] = -rng.uniform(0, 8, k)
+            self.spd[wake] = rng.uniform(50, 130, k)
+            self.ln[wake] = rng.uniform(6, 26, k)
+        a = self.active
+        self.head[a] += (self.spd[a] + v[a] * 140 + A.beat_env * 110) * dt
+        self.active[a & (self.head - self.ln > H)] = False
+        idx = np.flatnonzero(self.active)
+        if len(idx):
+            xs = (idx * 2).astype(np.float32)
+            h = self.head[idx]
+            L = self.ln[idx] * (0.8 + v[idx] * 1.2)
+            cv.segs(xs, h - L, xs, h, np.full(len(idx), 0.04, np.float32),
+                    np.full(len(idx), 0.85, np.float32), n=56)
+            cv.plot(xs, h, 1.0, glow=0.35)
+
+
+MODES = [Spectre, Eclipse, Cinders, Slipstream, Stormfront, Halo,
+         Aurora, Vortex, Datafall]
+
+# --------------------------------------------------------------------------
+# rendering
+# --------------------------------------------------------------------------
+
+MOON_STOPS = [(0x1a, 0x0b, 0x2e), (0x3a, 0x1f, 0x8f), (0x5b, 0x3b, 0xd0), (0x7b, 0x5c, 0xf0),
+              (0x9a, 0x4d, 0xe0), (0xc0, 0x70, 0xf0), (0xe0, 0x60, 0xf0),
+              (0xf5, 0x9c, 0xf8), (0xf5, 0xe6, 0xff)]
+
+# (kind, colors) ; palette = ANSI indices into YOUR terminal theme, dark -> hot
+PRESETS = {
+    "palette": ("palette", [4, 12, 5, 13, 1, 9, 7, 15]),
+    "moon": ("rgb", MOON_STOPS),
+    "ember": ("palette", [1, 9, 3, 11, 7, 15]),
+    "ice": ("palette", [4, 12, 6, 14, 7, 15]),
+    "mono": ("palette", [8, 7, 15]),
+}
+PRESET_ORDER = ["palette", "moon", "ember", "ice", "mono"]
+
+# only used by --png (a headless preview can't ask your terminal for its colors)
+PREVIEW_ANSI = {1: "#e060f0", 3: "#b79ad0", 4: "#5b3bd0", 5: "#9a4de0", 6: "#9887b0",
+                7: "#d9c9ec", 8: "#36264b", 9: "#f59cf8", 11: "#e6bcff", 12: "#8b6df5",
+                13: "#c070f0", 14: "#c4b4d8", 15: "#f5e6ff"}
+
+THRESH = 0.035
+
+
+def hex2rgb(h):
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+class Renderer:
+    def __init__(self, preset="palette", custom=None):
+        self.set_preset(preset, custom)
+        self.prev = None
+
+    def set_preset(self, name, custom=None):
+        self.name = name
+        kind, colors = ("palette", custom) if custom else PRESETS[name]
+        if kind == "rgb":
+            L = 40
+            pos = np.linspace(0, len(colors) - 1, L)
+            cols = []
+            for p in pos:
+                i = min(int(p), len(colors) - 2)
+                f = p - i
+                cols.append(tuple(int(round(colors[i][k] + (colors[i + 1][k] - colors[i][k]) * f))
+                                  for k in range(3)))
+            fg = [f"38;2;{r};{g};{b}" for r, g, b in cols]
+            bg = [f"48;2;{r};{g};{b}" for r, g, b in cols]
+            self.rgb = cols
+        else:
+            L = len(colors)
+            fg = [f"38;5;{c}" for c in colors]
+            bg = [f"48;5;{c}" for c in colors]
+            self.rgb = [hex2rgb(PREVIEW_ANSI.get(c, "#d9c9ec")) for c in colors]
+        self.L = L
+        esc, ch = [], []
+        for a in range(L + 1):
+            for b in range(L + 1):
+                if a == 0 and b == 0:
+                    esc.append("\x1b[0m"); ch.append(" ")
+                elif b == 0:
+                    esc.append(f"\x1b[0;{fg[a - 1]}m"); ch.append("\u2580")
+                elif a == 0:
+                    esc.append(f"\x1b[0;{fg[b - 1]}m"); ch.append("\u2584")
+                else:
+                    esc.append(f"\x1b[0;{fg[a - 1]};{bg[b - 1]}m"); ch.append("\u2580")
+        self.esc, self.ch = esc, ch
+        self.prev = None
+
+    def quantize(self, g):
+        g = np.clip(g, 0, 1)
+        q = 1 + np.minimum(self.L - 1, ((g - THRESH) / (1 - THRESH) * self.L).astype(np.int32))
+        return np.where(g < THRESH, 0, q)
+
+    def render(self, grid, row_offset=0):
+        q = self.quantize(grid)
+        idx = q[0::2] * (self.L + 1) + q[1::2]
+        rows = idx.shape[0]
+        W = idx.shape[1]
+        out = []
+        if self.prev is None or self.prev.shape != idx.shape:
+            self.prev = np.full_like(idx, -1)
+        for r in range(rows):
+            row = idx[r]
+            if np.array_equal(row, self.prev[r]):
+                continue
+            self.prev[r] = row
+            chg = np.flatnonzero(row[1:] != row[:-1]) + 1
+            starts = [0] + chg.tolist()
+            ends = chg.tolist() + [W]
+            parts = [f"\x1b[{r + 1 + row_offset};1H"]
+            for s, e in zip(starts, ends):
+                k = int(row[s])
+                parts.append(self.esc[k] + self.ch[k] * (e - s))
+            parts.append("\x1b[0m")
+            out.append("".join(parts))
+        return "".join(out)
+
+    def to_rgb(self, grid):
+        """Headless: intensity grid -> RGB image array (for --png)."""
+        q = self.quantize(grid)
+        lut = np.array([(7, 4, 12)] + self.rgb, np.uint8)
+        return lut[q]
+
+
+# --------------------------------------------------------------------------
+# headless preview
+# --------------------------------------------------------------------------
+
+
+def simulate(mode_cls, seconds, W, H, preset, custom=None, fps=30):
+    from_t = 0.0
+    ring = Ring()
+    A = Analyzer(ring)
+    cv = Canvas(W, H)
+    mode = mode_cls(W, H)
+    pos, t, dt = 0, 0.0, 1.0 / fps
+    for _ in range(int(seconds * fps)):
+        n = int(dt * RATE)
+        ring.push(demo_synth(pos, n))
+        pos += n
+        t += dt
+        A.update(dt, t)
+        cv.fade(mode.decay, dt)
+        mode.draw(cv, A, dt, t)
+        cv.a = np.minimum(cv.a, 1.0)
+    return cv.a.copy()
+
+
+def write_png(path, preset="palette"):
+    from PIL import Image, ImageDraw
+    W, H, S = 132, 84, 4
+    r = Renderer(preset)
+    tiles = []
+    for cls, secs in zip(MODES, (7.3, 7.9, 8.4, 7.6, 9.1, 7.4, 8.8, 8.2, 8.6)):
+        g = simulate(cls, secs, W, H, preset)
+        img = Image.fromarray(r.to_rgb(g)).resize((W * S, H * S), Image.NEAREST)
+        d = ImageDraw.Draw(img)
+        d.text((8, 6), cls.name, fill=(200, 180, 235))
+        tiles.append(img)
+    cols = 3
+    rows = (len(tiles) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * W * S + (cols + 1) * 8, rows * H * S + (rows + 1) * 8), (7, 4, 12))
+    for i, im in enumerate(tiles):
+        sheet.paste(im, (8 + (i % cols) * (W * S + 8), 8 + (i // cols) * (H * S + 8)))
+    sheet.save(path)
+
+
+# --------------------------------------------------------------------------
+# terminal app
+# --------------------------------------------------------------------------
+
+
+def list_sources():
+    try:
+        print(subprocess.run(["pactl", "list", "short", "sources"],
+                             capture_output=True, text=True).stdout)
+    except FileNotFoundError:
+        print("pactl not found (install libpulse / pipewire-pulse)")
+
+
+def read_keys(fd):
+    keys = []
+    if select.select([fd], [], [], 0)[0]:
+        data = os.read(fd, 64)
+        i = 0
+        while i < len(data):
+            if data[i:i + 3] == b"\x1b[C":
+                keys.append("right"); i += 3
+            elif data[i:i + 3] == b"\x1b[D":
+                keys.append("left"); i += 3
+            elif data[i] == 0x1b:
+                i += 1
+            else:
+                keys.append(chr(data[i])); i += 1
+    return keys
+
+
+def run(args):
+    import termios
+    import tty
+
+    ring = Ring()
+    if args.demo:
+        DemoSource(ring).start()
+        src_label = "demo"
+    else:
+        if shutil.which("parec") is None:
+            sys.exit("voidbloom: `parec` not found (install libpulse / pipewire-pulse), or try --demo")
+        ParecSource(ring, args.source).start()
+        src_label = args.source or "system audio"
+    A = Analyzer(ring)
+
+    custom = [int(c) for c in args.ramp.split(",")] if args.ramp else None
+    preset = args.color
+    rend = Renderer(preset, custom)
+    cur = 0
+    if args.mode:
+        names = [m.name.lower() for m in MODES]
+        cur = names.index(args.mode.lower())
+    auto, show_status = args.auto, args.status
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+
+    def restore():
+        sys.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    tty.setcbreak(fd)
+    atexit.register(restore)
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+
+    def build(cols, rows):
+        W, H = cols, max(rows - (1 if show_status else 0), 1) * 2
+        return Canvas(W, H), [M(W, H) for M in MODES]
+
+    size = shutil.get_terminal_size()
+    cv, modes = build(size.columns, size.lines)
+    last, t, frame_t = time.perf_counter(), 0.0, 1.0 / args.fps
+    beats_at_switch = 0
+    switch_t = 0.0
+
+    def switch(to):
+        nonlocal cur, beats_at_switch, switch_t
+        cur = to % len(MODES)
+        cv.a *= 0.3
+        beats_at_switch, switch_t = A.beats, t
+
+    try:
+        while True:
+            now = time.perf_counter()
+            dt = min(now - last, 0.1)
+            last = now
+            t += dt
+            for k in read_keys(fd):
+                if k in ("q", "\x03"):
+                    return
+                elif k in (" ", "right", "n"):
+                    switch(cur + 1)
+                elif k in ("left", "p"):
+                    switch(cur - 1)
+                elif k in "123456789" and k:
+                    switch(int(k) - 1)
+                elif k == "c":
+                    i = (PRESET_ORDER.index(rend.name) + 1) % len(PRESET_ORDER) \
+                        if rend.name in PRESET_ORDER else 0
+                    rend.set_preset(PRESET_ORDER[i])
+                elif k == "a":
+                    auto = not auto
+                elif k in ("h", "?"):
+                    show_status = not show_status
+                    cv, modes = build(size.columns, size.lines)   # give the row back / take it
+                    rend.prev = None
+                    sys.stdout.write("\x1b[0m\x1b[2J")
+                elif k in "+=":
+                    A.sens = min(A.sens * 1.2, 8)
+                elif k in "-_":
+                    A.sens = max(A.sens / 1.2, 0.15)
+            ns = shutil.get_terminal_size()
+            if ns != size:
+                size = ns
+                cv, modes = build(size.columns, size.lines)
+                rend.prev = None
+                sys.stdout.write("\x1b[2J")
+
+            A.update(dt, t)
+            if auto and (A.beats - beats_at_switch >= 32 or t - switch_t > 24):
+                switch(cur + 1)
+            m = modes[cur]
+            cv.fade(m.decay, dt)
+            m.draw(cv, A, dt, t)
+            np.minimum(cv.a, 1.0, out=cv.a)
+            out = rend.render(cv.a)
+            status = ""
+            if show_status:
+                auto_txt = " \u00b7 auto" if auto else ""
+                txt = (f" voidbloom \u00b7 {m.name.lower()} \u00b7 {rend.name}"
+                       f"{auto_txt} \u00b7 {src_label}   "
+                       f"1-9 jump  space next  c color  a auto  +/- gain  h hide  q quit")
+                status = (f"\x1b[{size.lines};1H\x1b[0;2m"
+                          + txt[:size.columns].ljust(size.columns) + "\x1b[0m")
+            sys.stdout.write("\x1b[?2026h" + out + status + "\x1b[?2026l")
+            sys.stdout.flush()
+            spare = frame_t - (time.perf_counter() - now)
+            if spare > 0:
+                time.sleep(spare)
+    finally:
+        restore()
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="voidbloom", description="audio-reactive particle visualizer for the terminal")
+    ap.add_argument("--demo", action="store_true", help="use the built-in synthetic track")
+    ap.add_argument("--source", help="PulseAudio/PipeWire source (default: monitor of default output)")
+    ap.add_argument("--list-sources", action="store_true")
+    ap.add_argument("--mode", choices=[m.name.lower() for m in MODES], help="starting effect")
+    ap.add_argument("--color", choices=PRESET_ORDER, default="palette")
+    ap.add_argument("--ramp", help="custom ANSI palette indices dark->hot, e.g. 4,12,5,13,1,9,15")
+    ap.add_argument("--auto", action="store_true", help="auto-cycle effects on beats")
+    ap.add_argument("--status", action="store_true", help="start with the status line visible (toggle with h)")
+    ap.add_argument("--fps", type=int, default=45)
+    ap.add_argument("--png", metavar="FILE", help="headless: render a preview sheet of every effect")
+    args = ap.parse_args()
+    if args.list_sources:
+        return list_sources()
+    if args.png:
+        write_png(args.png, args.color)
+        return print("wrote", args.png)
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
