@@ -75,9 +75,6 @@ fan and production sources, and how WARP uses it:
 - **Engaging is hidden behind a flash of light**, and the streaks get longer at higher warp.
 - **The music drives it.** A strong beat after a lull engages; a quiet stretch (about 1.6 s) drops you out; loudness sets the warp factor, shown in the status line (`h`) as `all stop`, `impulse` or `warp 8.6` on a TNG-style scale that never reaches 10.
 - **Colors.** TNG's streaks were short and rainbow-tinted. Try `voidbloom --mode warp --color trek` for a blue-to-white spectral ramp. It uses one ramp per effect, so it isn't a different hue on every streak; it follows your terminal theme by default.
-
-Not included: the exterior "rubber-band" stretch of the Enterprise-D leaving the frame, since that is a shot of a ship and this is a starfield. I also didn't find a source describing Voyager's warp visuals separately from TNG, so WARP treats them as the same era.
-
 <p align="center">
   <img src="assets/warp.png" alt="WARP going from all stop to engage, cruise, drop out" width="100%">
 </p>
