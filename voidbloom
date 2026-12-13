@@ -2,7 +2,7 @@
 """
 voidbloom - audio-reactive particle visualizer for the terminal.
 
-Nine effects, one engine. Colors come from your terminal's own palette
+Sixteen effects, one engine. Colors come from your terminal's own palette
 (ANSI 0-15), so whatever theme you run is the theme voidbloom wears.
 Press `c` for the truecolor "moon" gradient.
 
@@ -12,17 +12,20 @@ Press `c` for the truecolor "moon" gradient.
 The screen is 100% visualizer by default. Press `h` (or `?`) to show the
 status line and key hints; press it again to give the row back to the effect.
 
-keys:  space/->  next effect     <-  previous      1-9  jump to effect
-       c  color preset    a  auto-cycle on beats    +/-  sensitivity
-       h  show/hide status line                      q  quit
+keys:  space/->  next effect     <-  previous      1-9,0  effects 1-10
+       shift+1..6  effects 11-16 (!@#$%^)             c  color preset
+       a  auto-cycle (off/sequential/shuffle)        f  faint fade at the edges
+       +/-  sensitivity      h  show/hide status     q  quit
 """
 import argparse
 import atexit
 import collections
+import json
 import math
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -30,6 +33,7 @@ import time
 
 import numpy as np
 
+__version__ = "0.2.0"
 RATE = 44100
 FFT_N = 2048
 NBANDS = 128
@@ -83,6 +87,9 @@ class ParecSource(threading.Thread):
             n = len(data) // 4 * 4
             s = np.frombuffer(data[:n], np.int16).reshape(-1, 2)
             self.ring.push(s.mean(axis=1).astype(np.float32) / 32768.0)
+
+    def alive(self):
+        return self.p.poll() is None
 
     def stop(self):
         try:
@@ -170,12 +177,14 @@ class Analyzer:
         self.beats = 0
         self.wave = np.zeros(1024, np.float32)
         self.wref = 0.1
+        self.silent = 0.0
 
     def resample(self, n):
         return np.interp(np.linspace(0, self.nb - 1, n), np.arange(self.nb), self.v)
 
     def update(self, dt, t):
         x = self.ring.latest(FFT_N)
+        self.silent = self.silent + dt if float(np.abs(x).max()) < 3e-4 else 0.0
         spec = np.abs(np.fft.rfft(x * self.win)) / (FFT_N / 4)
         cs = np.concatenate(([0.0], np.cumsum(spec)))
         mean = (cs[self.hi] - cs[self.lo]) / (self.hi - self.lo)
@@ -297,6 +306,9 @@ class Mode:
 
     def draw(self, cv, A, dt, t):
         pass
+
+    def info(self):
+        return ""
 
 
 class Spectre(Mode):
@@ -657,8 +669,320 @@ class Datafall(Mode):
             cv.plot(xs, h, 1.0, glow=0.35)
 
 
+class Wormhole(Mode):
+    name = "WORMHOLE"
+    decay = 0.66
+
+    def reset(self):
+        self.z0 = 0.0
+        self.twist = 0.0
+        self.th = np.linspace(0, 2 * math.pi, 360, endpoint=False).astype(np.float32)
+        self.ang = np.abs(self.th - math.pi) / math.pi
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        cx, cy = W / 2, H / 2
+        R = math.hypot(W, H) * 0.62
+        self.z0 = (self.z0 + (0.28 + A.level * 0.9 + A.beat_env * 1.5) * dt) % 1.0
+        self.twist += dt * (0.18 + A.mid * 1.1)
+        vang = np.interp(self.ang * (A.nb - 1), np.arange(A.nb), A.v)
+        nring = 14
+        for k in range(nring):
+            f = (k + self.z0) / nring
+            depth = f ** 2.3
+            r = 2 + R * depth
+            wob = 1 + 0.30 * A.bass * np.sin(self.th * 3 + self.twist * 2.0 + k * 0.7)
+            bul = 1 + 0.55 * vang * depth
+            a = self.th + self.twist * (1.2 - f)
+            x = cx + np.cos(a) * r * wob * bul
+            y = cy + np.sin(a) * r * wob * bul
+            inten = min(1.0, 0.16 + 0.95 * depth ** 0.55 + 0.35 * A.beat_env * (1 - depth))
+            cv.plot(x, y, inten, glow=0.3 if depth > 0.25 else 0.0)
+        s = np.linspace(0.02, 1.0, 60, dtype=np.float32)
+        for j in range(6):
+            aa = j * math.pi / 3 + self.twist * 0.9 + s * 1.1
+            rr = 2 + R * s ** 2.3
+            cv.plot(cx + np.cos(aa) * rr, cy + np.sin(aa) * rr, 0.12 + 0.5 * s ** 0.8)
+        d = np.hypot(self.xx - cx, self.yy - cy)
+        cv.a = np.maximum(cv.a, np.clip((2 + 3 * A.bass - d) / 2 + 0.5, 0, 1) * 0.8)
+
+
+class Spiro(Mode):
+    name = "SPIRO"
+    decay = 0.80
+
+    def reset(self):
+        self.k = 3
+        self.pending = None
+        self.b = 0.5
+        self.rot = 0.0
+        self.last_switch = 0.0
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        cx, cy = W / 2, H / 2
+        m = min(W, H)
+        if A.beat > 0.6 and self.pending is None and t - self.last_switch > 3.0:
+            nk = int(rng.choice([2, 3, 4, 5, 6, 7, 8, 9, 11]))
+            self.pending = nk if nk != self.k else None
+        if self.pending is not None:
+            self.b = max(0.0, self.b - dt * 2.2)
+            if self.b <= 0.04:
+                self.k, self.pending, self.last_switch = self.pending, None, t
+        else:
+            self.b += (0.35 + 0.45 * A.mid - self.b) * (1 - math.exp(-dt / 0.25))
+        self.rot += dt * (0.12 + A.level * 0.8)
+        th = np.linspace(0, 2 * math.pi, 2200)
+        inten = 0.35 + 0.65 * (0.5 + 0.5 * np.sin(th * 3 + t * 2))
+        for scale, spin, kk, gl in ((1.0, 1.0, self.k, 0.35), (0.55, -1.6, self.k + 1, 0.0)):
+            z = np.exp(1j * (th + self.rot * spin)) + self.b * np.exp(1j * (kk * th - self.rot * 2.0 * spin))
+            sc = m * 0.46 * scale * (1 + 0.12 * A.bass) / (1 + self.b + 1e-3)
+            cv.plot(cx + z.real * sc, cy + z.imag * sc, inten * (1.0 if gl else 0.75), glow=gl)
+
+
+class Fireworks(Mode):
+    name = "FIREWORKS"
+    decay = 0.84
+
+    def reset(self):
+        self.rk = np.zeros((0, 5), np.float32)       # x, y, vx, vy, target_y
+        self.sparks = Particles(5000)
+
+    def burst(self, x, y, m, n=None):
+        n = n or int(rng.integers(70, 150))
+        a = rng.uniform(0, 2 * math.pi, n)
+        if rng.random() < 0.35:
+            sp = 0.32 * m * rng.uniform(0.96, 1.04, n)          # clean ring
+        else:
+            sp = rng.uniform(0.15, 0.34, n) * m                 # sphere
+        self.sparks.add(np.full(n, x), np.full(n, y), np.cos(a) * sp, np.sin(a) * sp,
+                        rng.uniform(1.0, 2.0, n))
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        m = min(W, H)
+        if A.beat:
+            n = 1 + int(A.beat * 2.4)
+            new = np.stack([rng.uniform(W * 0.12, W * 0.88, n), np.full(n, H - 1.0),
+                            rng.normal(0, 5, n), -rng.uniform(1.0, 1.5, n) * H,
+                            rng.uniform(H * 0.14, H * 0.55, n)], 1).astype(np.float32)
+            self.rk = np.vstack([self.rk, new])
+        if A.treb > 0.7 and rng.random() < 0.06:
+            self.burst(rng.uniform(W * 0.1, W * 0.9), rng.uniform(H * 0.1, H * 0.5), m * 0.5, 24)
+        rk = self.rk
+        if len(rk):
+            rk[:, 0] += rk[:, 2] * dt
+            rk[:, 1] += rk[:, 3] * dt
+            cv.segs(rk[:, 0], rk[:, 1] + 7, rk[:, 0], rk[:, 1],
+                    np.full(len(rk), 0.1, np.float32), np.full(len(rk), 0.9, np.float32), n=8)
+            boom = rk[:, 1] <= rk[:, 4]
+            for x, y in rk[boom][:, :2]:
+                self.burst(float(x), float(y), m)
+                cv.plot(np.array([x]), np.array([y]), 1.0, glow=0.6)
+            self.rk = rk[~boom & (rk[:, 1] > -10)]
+        self.sparks.step(dt, gy=0.12 * m, drag=1.15)
+        self.sparks.draw(cv, gain=1.0, power=0.6, glow=0.22)
+
+
+class Skyline(Mode):
+    name = "SKYLINE"
+    decay = 0.55
+
+    def reset(self):
+        W, H = self.W, self.H
+        ox, oy, wx, wy, thr, wb, ax, ay = [], [], [], [], [], [], [], []
+        x = 0
+        while x < W:
+            w = int(rng.integers(7, 17))
+            top = H - int(rng.uniform(0.20, 0.68) * H)
+            xe = min(x + w, W)
+            ox.extend(range(x, xe)); oy.extend([top] * (xe - x))
+            for yy in range(top, H):
+                ox.extend((x, xe - 1)); oy.extend((yy, yy))
+            for px in range(x + 2, xe - 2, 3):
+                for py in range(top + 3, H - 2, 4):
+                    if rng.random() < 0.8:
+                        wx.append(px); wy.append(py); thr.append(rng.uniform(0.1, 0.95))
+                        wb.append(min(abs((px - W / 2) / (W / 2)) * 0.8 + rng.uniform(0, 0.2), 1.0))
+            if rng.random() < 0.35:
+                ax.append((x + xe) // 2); ay.append(top - 4)
+            x = xe + int(rng.integers(0, 2))
+        f = lambda a, dt_=np.float32: np.array(a, dt_)
+        self.ox, self.oy = f(ox), f(oy)
+        self.wx, self.wy, self.thr = f(wx), f(wy), f(thr)
+        self.band = (f(wb) * (NBANDS - 1)).astype(int)
+        self.ax, self.ay = f(ax), f(ay)
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        mx, my, rm = W * 0.74, H * 0.26, min(W, H) * 0.12 * (1 + 0.1 * A.bass)
+        d = np.hypot(self.xx - mx, self.yy - my)
+        moon = np.clip((rm - d) / 2 + 0.5, 0, 1) * 0.30 \
+            + np.where(d > rm, np.exp(-np.clip(d - rm, 0, None) / (rm * 0.5)) * 0.10, 0)
+        cv.a = np.maximum(cv.a, moon)
+        if len(self.wx):
+            v = A.v[self.band]
+            lit = v * 1.5 + 0.2 + 0.25 * A.beat_env + 0.06 * rng.standard_normal(len(v)) > self.thr
+            wi = 0.45 + 0.55 * np.clip(v[lit], 0, 1)
+            for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                cv.plot(self.wx[lit] + dx, self.wy[lit] + dy, wi)
+        cv.plot(self.ox, self.oy, 0.14)
+        if len(self.ax):
+            cv.plot(self.ax, self.ay, 1.0 if int(t * 1.6) % 2 == 0 else 0.3)
+
+
+class Radar(Mode):
+    name = "RADAR"
+    decay = 0.975
+
+    def reset(self):
+        self.ang = 0.0
+        self.ping = -1.0
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        cx, cy = W / 2, H / 2
+        R = min(W, H) * 0.46
+        a0 = self.ang
+        a1 = a0 + (1.1 + A.level * 1.7) * dt
+        self.ang = a1 % (2 * math.pi)
+        n = max(2, int((a1 - a0) * R * 0.8))
+        phi = np.linspace(a0, a1, n, dtype=np.float32)
+        mir = np.abs((phi % (2 * math.pi)) - math.pi) / math.pi
+        vv = np.interp(mir * (A.nb - 1), np.arange(A.nb), A.v).astype(np.float32)
+        rr = R * (0.14 + 0.86 * vv ** 2.4)
+        c, s = np.cos(phi), np.sin(phi)
+        keep = vv > 0.24                                              # only real peaks leave a blip
+        c, s, rr, vv = c[keep], s[keep], rr[keep], vv[keep]
+        if len(vv):
+            r0 = np.maximum(rr - 4.0, R * 0.12).astype(np.float32)    # short tail behind each blip
+            cv.segs(cx + c * r0, cy + s * r0, cx + c * rr, cy + s * rr,
+                    np.full(len(vv), 0.10, np.float32), 0.30 + 0.60 * vv, n=5)
+            cv.plot(cx + c * rr, cy + s * rr, 0.40 + 0.60 * vv, glow=0.35)
+        cv.segs(np.array([cx]), np.array([cy]), np.array([cx + math.cos(a1) * R]),
+                np.array([cy + math.sin(a1) * R]), np.array([0.3], np.float32),
+                np.array([1.0], np.float32), n=int(R) + 2)
+        th = np.linspace(0, 2 * math.pi, 300, dtype=np.float32)
+        for f in (0.35, 0.7, 1.0):
+            cv.plot(cx + np.cos(th) * R * f, cy + np.sin(th) * R * f, 0.16)
+        if A.beat:
+            self.ping = 0.0
+        if self.ping >= 0:
+            self.ping += dt * 1.1
+            if self.ping > 1:
+                self.ping = -1.0
+            else:
+                cv.plot(cx + np.cos(th) * R * self.ping, cy + np.sin(th) * R * self.ping,
+                        0.7 * (1 - self.ping))
+
+
+class Waterfall(Mode):
+    name = "WATERFALL"
+    decay = 0.985
+
+    def reset(self):
+        self.acc = 0.0
+
+    def draw(self, cv, A, dt, t):
+        W = self.W
+        self.acc += dt * 34.0
+        steps = min(int(self.acc), 6)
+        self.acc -= int(self.acc)
+        if steps:
+            cv.a[:-steps] = cv.a[steps:].copy()
+            half = A.resample(max(W // 2, 1))
+            row = np.concatenate([half[::-1], half])
+            row = np.pad(row, (0, max(W - len(row), 0)), mode="edge")[:W]
+            row = np.clip((row - 0.20) / 0.80, 0, 1) ** 1.3 * (1 + 0.4 * A.beat_env)
+            row = np.clip(row, 0, 1)
+            cv.a[-steps:] = row[None, :]
+
+
+class Warp(Mode):
+    """Warp drive, TNG-era viewscreen style.
+
+    Facts this follows: streaks always radiate from the center of the view; stars
+    are stationary until the ship engages; engaging is covered by a flash; at
+    higher warp the streaks get longer and faster; dropping out collapses the
+    streaks back into ordinary stationary stars. The music drives the transitions
+    (a strong beat engages, a quiet passage drops out) and the warp factor.
+    Try it with the spectral `trek` color preset: `voidbloom --mode warp --color trek`.
+    """
+    name = "WARP"
+    decay = 0.50
+
+    def reset(self):
+        n = 520
+        self.ang = rng.uniform(0, 2 * math.pi, n).astype(np.float32)
+        self.r = (np.sqrt(rng.random(n)) * 0.97 + 0.015).astype(np.float32)   # uniform over the screen
+        self.lum = rng.uniform(0.55, 1.0, n).astype(np.float32)
+        # the stationary starfield: what you see at all stop, and again after dropping out
+        self.sa, self.sr, self.sl = self.ang.copy(), self.r.copy(), self.lum.copy()
+        self.w = 0.0
+        self.warping = False
+        self.quiet = 0.0
+        self.flash = 0.0
+        self.cool = 0.0
+
+    def info(self):
+        if self.w < 0.03:
+            return "all stop"
+        if self.w < 0.12:
+            return "impulse"
+        return f"warp {9.9 * (1 - math.exp(-self.w * 2.0)):.1f}"
+
+    def draw(self, cv, A, dt, t):
+        W, H = self.W, self.H
+        cx, cy = W / 2, H / 2
+        R = math.hypot(W, H) / 2
+        self.cool -= dt
+        if not self.warping:
+            if A.beat > 0.7 and A.level > 0.22 and self.cool <= 0:          # ENGAGE
+                self.warping, self.flash, self.quiet = True, 1.0, 0.0
+                self.ang, self.r, self.lum = self.sa.copy(), self.sr.copy(), self.sl.copy()   # start from the field you were looking at
+        else:
+            self.quiet = self.quiet + dt if A.level < 0.14 else 0.0
+            if self.quiet > 1.6:                                              # DROP OUT
+                self.warping, self.cool = False, 1.5
+                self.sa = rng.uniform(0, 2 * math.pi, len(self.sa)).astype(np.float32)   # a new patch of sky
+                self.sr = (np.sqrt(rng.random(len(self.sr))) * 0.97 + 0.015).astype(np.float32)
+                self.sl = rng.uniform(0.55, 1.0, len(self.sl)).astype(np.float32)
+        target = min(0.22 + A.level * 1.1 + A.beat_env * 0.5, 1.25) if self.warping else 0.0
+        tau = 0.30 if target > self.w else 0.9
+        self.w += (target - self.w) * (1 - math.exp(-dt / tau))
+        if self.w < 0.004:
+            self.w = 0.0
+        w = self.w
+        self.flash *= math.exp(-dt / 0.13)
+
+        if w > 0:                                   # stars fly outward from the vanishing point
+            self.r += self.r * (3.2 * w ** 1.6) * (0.35 + 2.0 * self.r) * dt
+            dead = self.r > 1.0
+            k = int(dead.sum())
+            if k:
+                self.r[dead] = rng.uniform(0.02, 0.10, k)
+                self.ang[dead] = rng.uniform(0, 2 * math.pi, k)
+                self.lum[dead] = rng.uniform(0.55, 1.0, k)
+        fade_in = min(1.0, w / 0.06)                # streaks fade in as the stationary field fades out
+        if fade_in < 1.0:
+            cs, ss = np.cos(self.sa), np.sin(self.sa)
+            tw = 0.75 + 0.25 * np.sin(t * 1.7 + self.sa * 40)
+            sb = np.clip((0.22 + 0.85 * self.sr ** 0.55) * self.sl * tw * 0.85, 0, 1) * (1 - fade_in)
+            cv.plot(cx + cs * self.sr * R, cy + ss * self.sr * R, sb)
+        if w > 0:                                   # radial streaks, longer at higher warp
+            c, sn = np.cos(self.ang), np.sin(self.ang)
+            bright = np.clip((0.30 + 0.80 * self.r ** 0.5) * self.lum, 0, 1) * fade_in
+            s_ = 2.4 * w ** 1.4
+            r_back = self.r / (1 + s_ * (0.35 + 3.0 * self.r))
+            cv.segs(cx + c * r_back * R, cy + sn * r_back * R, cx + c * self.r * R, cy + sn * self.r * R,
+                    bright * 0.22, bright, n=4 + int(14 * min(w, 1.0)))
+        if self.flash > 0.03:                       # the flash that hides the jump
+            cv.a = np.maximum(cv.a, self.flash * 0.5)
+
+
 MODES = [Spectre, Eclipse, Cinders, Slipstream, Stormfront, Halo,
-         Aurora, Vortex, Datafall]
+         Aurora, Vortex, Datafall, Wormhole, Spiro, Fireworks, Skyline,
+         Radar, Waterfall, Warp]
 
 # --------------------------------------------------------------------------
 # rendering
@@ -669,14 +993,18 @@ MOON_STOPS = [(0x1a, 0x0b, 0x2e), (0x3a, 0x1f, 0x8f), (0x5b, 0x3b, 0xd0), (0x7b,
               (0xf5, 0x9c, 0xf8), (0xf5, 0xe6, 0xff)]
 
 # (kind, colors) ; palette = ANSI indices into YOUR terminal theme, dark -> hot
+TREK_STOPS = [(5, 8, 40), (14, 40, 150), (30, 100, 235), (60, 170, 255),
+              (110, 235, 255), (235, 255, 255)]
+
 PRESETS = {
     "palette": ("palette", [4, 12, 5, 13, 1, 9, 7, 15]),
     "moon": ("rgb", MOON_STOPS),
+    "trek": ("rgb", TREK_STOPS),
     "ember": ("palette", [1, 9, 3, 11, 7, 15]),
     "ice": ("palette", [4, 12, 6, 14, 7, 15]),
     "mono": ("palette", [8, 7, 15]),
 }
-PRESET_ORDER = ["palette", "moon", "ember", "ice", "mono"]
+PRESET_ORDER = ["palette", "moon", "trek", "ember", "ice", "mono"]
 
 # only used by --png (a headless preview can't ask your terminal for its colors)
 PREVIEW_ANSI = {1: "#e060f0", 3: "#b79ad0", 4: "#5b3bd0", 5: "#9a4de0", 6: "#9887b0",
@@ -692,12 +1020,18 @@ def hex2rgb(h):
 
 
 class Renderer:
-    def __init__(self, preset="palette", custom=None):
+    def __init__(self, preset="palette", custom=None, fade=False):
+        self.fade = fade
         self.set_preset(preset, custom)
         self.prev = None
 
+    def set_fade(self, on):
+        self.fade = on
+        self.set_preset(self.name, self.custom)
+
     def set_preset(self, name, custom=None):
         self.name = name
+        self.custom = custom
         kind, colors = ("palette", custom) if custom else PRESETS[name]
         if kind == "rgb":
             L = 40
@@ -717,15 +1051,20 @@ class Renderer:
             bg = [f"48;5;{c}" for c in colors]
             self.rgb = [hex2rgb(PREVIEW_ANSI.get(c, "#d9c9ec")) for c in colors]
         self.L = L
+        # faint (SGR 2) on the dimmest levels of single-half cells: the terminal
+        # blends them toward your real background instead of a flat palette color.
+        faint = self.fade and kind == "palette"
+        flv = max(1, L // 4)
+        dim = lambda lv: "2;" if faint and lv <= flv else ""
         esc, ch = [], []
         for a in range(L + 1):
             for b in range(L + 1):
                 if a == 0 and b == 0:
                     esc.append("\x1b[0m"); ch.append(" ")
                 elif b == 0:
-                    esc.append(f"\x1b[0;{fg[a - 1]}m"); ch.append("\u2580")
+                    esc.append(f"\x1b[0;{dim(a)}{fg[a - 1]}m"); ch.append("\u2580")
                 elif a == 0:
-                    esc.append(f"\x1b[0;{fg[b - 1]}m"); ch.append("\u2584")
+                    esc.append(f"\x1b[0;{dim(b)}{fg[b - 1]}m"); ch.append("\u2584")
                 else:
                     esc.append(f"\x1b[0;{fg[a - 1]};{bg[b - 1]}m"); ch.append("\u2580")
         self.esc, self.ch = esc, ch
@@ -768,49 +1107,6 @@ class Renderer:
 
 
 # --------------------------------------------------------------------------
-# headless preview
-# --------------------------------------------------------------------------
-
-
-def simulate(mode_cls, seconds, W, H, preset, custom=None, fps=30):
-    from_t = 0.0
-    ring = Ring()
-    A = Analyzer(ring)
-    cv = Canvas(W, H)
-    mode = mode_cls(W, H)
-    pos, t, dt = 0, 0.0, 1.0 / fps
-    for _ in range(int(seconds * fps)):
-        n = int(dt * RATE)
-        ring.push(demo_synth(pos, n))
-        pos += n
-        t += dt
-        A.update(dt, t)
-        cv.fade(mode.decay, dt)
-        mode.draw(cv, A, dt, t)
-        cv.a = np.minimum(cv.a, 1.0)
-    return cv.a.copy()
-
-
-def write_png(path, preset="palette"):
-    from PIL import Image, ImageDraw
-    W, H, S = 132, 84, 4
-    r = Renderer(preset)
-    tiles = []
-    for cls, secs in zip(MODES, (7.3, 7.9, 8.4, 7.6, 9.1, 7.4, 8.8, 8.2, 8.6)):
-        g = simulate(cls, secs, W, H, preset)
-        img = Image.fromarray(r.to_rgb(g)).resize((W * S, H * S), Image.NEAREST)
-        d = ImageDraw.Draw(img)
-        d.text((8, 6), cls.name, fill=(200, 180, 235))
-        tiles.append(img)
-    cols = 3
-    rows = (len(tiles) + cols - 1) // cols
-    sheet = Image.new("RGB", (cols * W * S + (cols + 1) * 8, rows * H * S + (rows + 1) * 8), (7, 4, 12))
-    for i, im in enumerate(tiles):
-        sheet.paste(im, (8 + (i % cols) * (W * S + 8), 8 + (i // cols) * (H * S + 8)))
-    sheet.save(path)
-
-
-# --------------------------------------------------------------------------
 # terminal app
 # --------------------------------------------------------------------------
 
@@ -840,29 +1136,64 @@ def read_keys(fd):
     return keys
 
 
+STATE_PATH = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+    "voidbloom", "state.json")
+DIGITS = "1234567890"
+SHIFTED = "!@#$%^&*("
+AUTO_LABEL = ("", "auto", "shuffle")
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(d):
+    try:
+        os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+        with open(STATE_PATH, "w") as f:
+            json.dump(d, f)
+    except Exception:
+        pass
+
+
 def run(args):
     import termios
     import tty
 
+    names = [m.name.lower() for m in MODES]
+    state = {} if args.no_state else load_state()
+
     ring = Ring()
+    src = None
     if args.demo:
         DemoSource(ring).start()
         src_label = "demo"
     else:
         if shutil.which("parec") is None:
             sys.exit("voidbloom: `parec` not found (install libpulse / pipewire-pulse), or try --demo")
-        ParecSource(ring, args.source).start()
+        src = ParecSource(ring, args.source)
+        src.start()
         src_label = args.source or "system audio"
     A = Analyzer(ring)
+    try:
+        A.sens = min(max(float(state.get("sens", 1.0)), 0.15), 8.0)
+    except (TypeError, ValueError):
+        pass
 
     custom = [int(c) for c in args.ramp.split(",")] if args.ramp else None
-    preset = args.color
-    rend = Renderer(preset, custom)
-    cur = 0
-    if args.mode:
-        names = [m.name.lower() for m in MODES]
-        cur = names.index(args.mode.lower())
-    auto, show_status = args.auto, args.status
+    preset = args.color or state.get("color") or "palette"
+    if preset not in PRESETS:
+        preset = "palette"
+    rend = Renderer(preset, custom, fade=args.fade or bool(state.get("fade", False)))
+    pick = args.mode or state.get("mode") or names[0]
+    cur = names.index(pick) if pick in names else 0
+    auto = 2 if args.shuffle else (1 if args.auto else 0)
+    show_status = args.status
 
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
@@ -874,6 +1205,9 @@ def run(args):
 
     tty.setcbreak(fd)
     atexit.register(restore)
+    for sig in ("SIGTERM", "SIGHUP"):                   # leave the terminal clean when killed
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), lambda *_: sys.exit(0))
     sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J")
 
     def build(cols, rows):
@@ -885,6 +1219,7 @@ def run(args):
     last, t, frame_t = time.perf_counter(), 0.0, 1.0 / args.fps
     beats_at_switch = 0
     switch_t = 0.0
+    had_notice = False
 
     def switch(to):
         nonlocal cur, beats_at_switch, switch_t
@@ -905,14 +1240,23 @@ def run(args):
                     switch(cur + 1)
                 elif k in ("left", "p"):
                     switch(cur - 1)
-                elif k in "123456789" and k:
-                    switch(int(k) - 1)
+                elif k in DIGITS:
+                    idx = (int(k) - 1) % 10
+                    if idx < len(MODES):
+                        switch(idx)
+                elif k in SHIFTED:
+                    idx = 10 + SHIFTED.index(k)
+                    if idx < len(MODES):
+                        switch(idx)
                 elif k == "c":
                     i = (PRESET_ORDER.index(rend.name) + 1) % len(PRESET_ORDER) \
                         if rend.name in PRESET_ORDER else 0
                     rend.set_preset(PRESET_ORDER[i])
+                elif k == "f":
+                    rend.set_fade(not rend.fade)
+                    rend.prev = None
                 elif k == "a":
-                    auto = not auto
+                    auto = (auto + 1) % 3
                 elif k in ("h", "?"):
                     show_status = not show_status
                     cv, modes = build(size.columns, size.lines)   # give the row back / take it
@@ -931,26 +1275,47 @@ def run(args):
 
             A.update(dt, t)
             if auto and (A.beats - beats_at_switch >= 32 or t - switch_t > 24):
-                switch(cur + 1)
+                if auto == 1:
+                    switch(cur + 1)
+                else:
+                    switch(int(rng.choice([i for i in range(len(MODES)) if i != cur])))
             m = modes[cur]
             cv.fade(m.decay, dt)
             m.draw(cv, A, dt, t)
             np.minimum(cv.a, 1.0, out=cv.a)
+
+            notice = ""
+            if src is not None:
+                if not src.alive():
+                    notice = "audio capture stopped (parec exited) - try: voidbloom --list-sources"
+                elif A.silent > 6.0:
+                    notice = "no audio signal - play something, or check: voidbloom --list-sources"
+            if had_notice and not notice:
+                rend.prev = None                          # repaint the row the message sat on
+            had_notice = bool(notice)
+
             out = rend.render(cv.a)
-            status = ""
+            extra = ""
+            if notice:
+                nt = notice[:max(size.columns - 2, 1)]
+                extra = (f"\x1b[{max(size.lines // 2, 1)};{max((size.columns - len(nt)) // 2 + 1, 1)}H"
+                         f"\x1b[0;2m{nt}\x1b[0m")
             if show_status:
-                auto_txt = " \u00b7 auto" if auto else ""
-                txt = (f" voidbloom \u00b7 {m.name.lower()} \u00b7 {rend.name}"
-                       f"{auto_txt} \u00b7 {src_label}   "
-                       f"1-9 jump  space next  c color  a auto  +/- gain  h hide  q quit")
-                status = (f"\x1b[{size.lines};1H\x1b[0;2m"
+                bits = [AUTO_LABEL[auto], "fade" if rend.fade else "", m.info()]
+                flags = "".join(f" \u00b7 {b}" for b in bits if b)
+                txt = (f" voidbloom \u00b7 {m.name.lower()} \u00b7 {rend.name}{flags} \u00b7 {src_label}   "
+                       "1-9 jump  space next  c color  f fade  a auto  +/- gain  h hide  q quit")
+                extra += (f"\x1b[{size.lines};1H\x1b[0;2m"
                           + txt[:size.columns].ljust(size.columns) + "\x1b[0m")
-            sys.stdout.write("\x1b[?2026h" + out + status + "\x1b[?2026l")
+            sys.stdout.write("\x1b[?2026h" + out + extra + "\x1b[?2026l")
             sys.stdout.flush()
             spare = frame_t - (time.perf_counter() - now)
             if spare > 0:
                 time.sleep(spare)
     finally:
+        if not args.no_state:
+            save_state({"mode": names[cur], "color": rend.name, "sens": round(A.sens, 3),
+                        "fade": rend.fade})
         restore()
 
 
@@ -959,20 +1324,26 @@ def main():
         prog="voidbloom", description="audio-reactive particle visualizer for the terminal")
     ap.add_argument("--demo", action="store_true", help="use the built-in synthetic track")
     ap.add_argument("--source", help="PulseAudio/PipeWire source (default: monitor of default output)")
-    ap.add_argument("--list-sources", action="store_true")
+    ap.add_argument("--list-sources", action="store_true", help="list audio sources and exit")
+    ap.add_argument("--list-modes", action="store_true", help="list effects and exit")
     ap.add_argument("--mode", choices=[m.name.lower() for m in MODES], help="starting effect")
-    ap.add_argument("--color", choices=PRESET_ORDER, default="palette")
+    ap.add_argument("--color", choices=PRESET_ORDER, help="color preset (default: palette)")
     ap.add_argument("--ramp", help="custom ANSI palette indices dark->hot, e.g. 4,12,5,13,1,9,15")
+    ap.add_argument("--fade", action="store_true", help="blend the dimmest pixels into your background (SGR faint)")
     ap.add_argument("--auto", action="store_true", help="auto-cycle effects on beats")
+    ap.add_argument("--shuffle", action="store_true", help="auto-cycle in random order")
     ap.add_argument("--status", action="store_true", help="start with the status line visible (toggle with h)")
+    ap.add_argument("--no-state", action="store_true", help="don't load or save the last-used settings")
     ap.add_argument("--fps", type=int, default=45)
-    ap.add_argument("--png", metavar="FILE", help="headless: render a preview sheet of every effect")
+    ap.add_argument("--version", action="version", version=f"voidbloom {__version__}")
     args = ap.parse_args()
     if args.list_sources:
         return list_sources()
-    if args.png:
-        write_png(args.png, args.color)
-        return print("wrote", args.png)
+    if args.list_modes:
+        for i, m in enumerate(MODES, 1):
+            key = DIGITS[(i - 1)] if i <= 10 else "shift+" + str(i - 10)
+            print(f"{i:2d}  {m.name.lower():<11} key: {key}")
+        return
     run(args)
 
 

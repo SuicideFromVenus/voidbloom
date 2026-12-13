@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the README assets (banner.png, preview.png, demo.gif) headlessly.
+"""Regenerate the README assets (banner.png, preview.png, warp.png, demo.gif) headlessly.
 
     python3 tools/make_previews.py
 
@@ -87,21 +87,58 @@ def sheet():
     W, H, S = 132, 84, 4
     r = vb.Renderer("palette")
     tiles = []
-    for cls, secs in zip(vb.MODES, (7.3, 7.9, 8.4, 7.6, 9.1, 7.4, 8.8, 8.2, 8.6)):
+    for i, cls in enumerate(vb.MODES):
+        secs = 7.0 + (i * 0.37) % 2.4
         g = None
         for g in run_mode(cls, W, H, secs, 0.1, step=1):
             pass
         im = Image.fromarray(r.to_rgb(g)).resize((W * S, H * S), Image.NEAREST)
         ImageDraw.Draw(im).text((10, 8), cls.name, font=font(FONT_BOLD, 15), fill=(200, 180, 235))
         tiles.append(im)
-    cols, rows, pad = 3, 3, 8
+    cols, pad = 4, 8
+    rows = (len(tiles) + cols - 1) // cols
     out = Image.new("RGB", (cols * W * S + (cols + 1) * pad, rows * H * S + (rows + 1) * pad), BG)
     for i, im in enumerate(tiles):
         out.paste(im, (pad + (i % cols) * (W * S + pad), pad + (i // cols) * (H * S + pad)))
     out.save(os.path.join(OUT, "preview.png"), optimize=True)
 
 
-def gif(seconds_each=2.4, fps=15):
+def warp():
+    """Six-panel strip of the WARP state machine (silence -> music -> silence), in the spectral `trek` preset."""
+    W, H, S = 132, 84, 3
+    r = vb.Renderer("trek")
+    ring = vb.Ring()
+    A = vb.Analyzer(ring)
+    cv = vb.Canvas(W, H)
+    m = vb.Warp(W, H)
+    fps, pos, t, dt = 30, 0, 0.0, 1.0 / 30
+    frames = []
+    for i in range(int(14 * fps)):
+        n = int(dt * vb.RATE)
+        ring.push(vb.demo_synth(pos, n) if 1.5 <= i * dt < 8.0 else np.zeros(n, np.float32))
+        pos += n
+        t += dt
+        A.update(dt, t)
+        cv.fade(m.decay, dt)
+        m.draw(cv, A, dt, t)
+        cv.a = np.minimum(cv.a, 1.0)
+        frames.append((m.info(), cv.a.copy()))
+    moments = [(1.0, "all stop"), (1.62, "engage"), (2.1, "accelerating"),
+               (5.0, "cruising"), (9.3, "dropping out"), (12.8, "new sky")]
+    tiles = []
+    for sec, label in moments:
+        info, g = frames[min(int(sec * fps), len(frames) - 1)]
+        im = Image.fromarray(r.to_rgb(g)).resize((W * S, H * S), Image.NEAREST)
+        ImageDraw.Draw(im).text((8, 6), f"{label}  |  {info}", font=font(FONT_BOLD, 13), fill=(210, 235, 255))
+        tiles.append(im)
+    pad = 8
+    out = Image.new("RGB", (3 * W * S + 4 * pad, 2 * H * S + 3 * pad), BG)
+    for i, im in enumerate(tiles):
+        out.paste(im, (pad + (i % 3) * (W * S + pad), pad + (i // 3) * (H * S + pad)))
+    out.save(os.path.join(OUT, "warp.png"), optimize=True)
+
+
+def gif(seconds_each=2.0, fps=15):
     """One looping GIF cycling through all nine effects, exact-palette (tiny)."""
     W, H, S = 120, 72, 3
     r = vb.Renderer("palette")
@@ -123,8 +160,8 @@ def gif(seconds_each=2.4, fps=15):
 
 
 if __name__ == "__main__":
-    which = sys.argv[1:] or ["banner", "sheet", "gif"]
+    which = sys.argv[1:] or ["banner", "sheet", "warp", "gif"]
     for name in which:
         print("rendering", name, "...")
-        {"banner": banner, "sheet": sheet, "gif": gif}[name]()
+        {"banner": banner, "sheet": sheet, "warp": warp, "gif": gif}[name]()
     print("done ->", OUT)

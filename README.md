@@ -10,11 +10,11 @@
 </p>
 
 <p align="center">
-  <b>nine audio-reactive effects &nbsp;·&nbsp; one file &nbsp;·&nbsp; wears your terminal's own colors</b>
+  <b>sixteen audio-reactive effects &nbsp;·&nbsp; one file &nbsp;·&nbsp; wears your terminal's own colors</b>
 </p>
 
 <p align="center">
-  <img src="assets/demo.gif" alt="voidbloom cycling through all nine effects" width="720">
+  <img src="assets/demo.gif" alt="voidbloom cycling through every effect" width="720">
 </p>
 
 ---
@@ -27,9 +27,11 @@ config files. It is a single Python script that draws with half-block
 characters for twice the vertical resolution, and it paints with **your
 terminal's own ANSI palette**, so it automatically matches whatever theme you run.
 
-- **Nine effects**, each reacting to bass, mids, treble and beats differently
+- **Sixteen effects**, each reacting to bass, mids, treble and beats differently
 - **Follows your theme**: uses palette slots, not hardcoded colors; empty cells keep your native background (and transparency)
 - **Full screen, nothing else**: the status bar is hidden by default
+- **Remembers you**: reopens on the last effect, color and gain you used
+- **Tells you when something's wrong**: an on-screen notice if no audio arrives or capture dies
 - **Beat-aware**: kicks fire shockwaves, lightning, bursts and flashes
 - **One file, two dependencies**: `python3` + `numpy`, plus `parec` for capture
 - **Fast**: only changed rows are redrawn, with run-length-encoded color spans
@@ -39,7 +41,7 @@ terminal's own ANSI palette**, so it automatically matches whatever theme you ru
 ## ✦ The effects
 
 <p align="center">
-  <img src="assets/preview.png" alt="all nine effects" width="100%">
+  <img src="assets/preview.png" alt="all sixteen effects" width="100%">
 </p>
 
 | key | effect | what it does |
@@ -53,6 +55,32 @@ terminal's own ANSI palette**, so it automatically matches whatever theme you ru
 | `7` | **AURORA** | light curtains that rise on bass and flare on beats |
 | `8` | **VORTEX** | a rotating spiral galaxy with a shockwave ring on every kick |
 | `9` | **DATAFALL** | cyberpunk data rain, one stream per frequency band |
+| `0` | **WORMHOLE** | a twisting tunnel; bass wobbles the rings, the spectrum bulges them |
+| `⇧1` | **SPIRO** | spirograph curves that morph to a new pattern on strong beats |
+| `⇧2` | **FIREWORKS** | every kick launches a shell; rings and spheres, treble adds glitter |
+| `⇧3` | **SKYLINE** | a neon city; windows light up with the spectrum, antennas blink |
+| `⇧4` | **RADAR** | a sweep that leaves the spectrum behind as fading blips; kicks send a ping |
+| `⇧5` | **WATERFALL** | a scrolling spectrogram rising out of the floor |
+| `⇧6` | **WARP** | TNG-style warp drive: engage on a big beat, stars streak, drop out on quiet (see below) |
+
+(`⇧` is Shift, so `⇧1` is `!`, `⇧2` is `@` and so on, on a US keyboard layout. Any effect also works with `--mode <name>`; `voidbloom --list-modes` prints them all.)
+
+### About WARP
+
+Built to follow the TNG-era viewscreen rather than a generic "hyperspace" look. What I checked in
+fan and production sources, and how WARP uses it:
+
+- **Streaks radiate from the center of the screen.** The vanishing point is the middle of the view.
+- **Stars are stationary until the ship engages**, and when it drops out the streaks collapse back into ordinary stationary stars. So WARP has real states: *all stop → engage → warp → drop out*.
+- **Engaging is hidden behind a flash of light**, and the streaks get longer at higher warp.
+- **The music drives it.** A strong beat after a lull engages; a quiet stretch (about 1.6 s) drops you out; loudness sets the warp factor, shown in the status line (`h`) as `all stop`, `impulse` or `warp 8.6` on a TNG-style scale that never reaches 10.
+- **Colors.** TNG's streaks were short and rainbow-tinted. Try `voidbloom --mode warp --color trek` for a blue-to-white spectral ramp. It uses one ramp per effect, so it isn't a different hue on every streak; it follows your terminal theme by default.
+
+Not included: the exterior "rubber-band" stretch of the Enterprise-D leaving the frame, since that is a shot of a ship and this is a starfield. I also didn't find a source describing Voyager's warp visuals separately from TNG, so WARP treats them as the same era.
+
+<p align="center">
+  <img src="assets/warp.png" alt="WARP going from all stop to engage, cruise, drop out" width="100%">
+</p>
 
 ---
 
@@ -150,6 +178,10 @@ voidbloom --demo                   # built-in synthetic track
 voidbloom --mode vortex            # start on a specific effect
 voidbloom --mode halo --color moon --auto
 voidbloom --status                 # start with the status line visible
+voidbloom --shuffle                # auto-cycle effects in random order
+voidbloom --fade                   # blend the dimmest pixels into your background
+voidbloom --no-state               # ignore / don't write the remembered settings
+voidbloom --list-modes             # print every effect and its key
 voidbloom --fps 30                 # lighter on very large terminals
 voidbloom --list-sources           # find an audio source name
 voidbloom --source <name>          # capture a specific source
@@ -159,14 +191,18 @@ voidbloom --ramp 4,12,5,13,1,9,15  # your own palette slots, dark -> hot
 ### Keys
 
 The screen is **100% visualizer** by default. Press `h` anytime to bring up the key hints.
+Your last effect, color preset, gain and fade setting are remembered in
+`~/.local/state/voidbloom/state.json` (use `--no-state` to skip).
 
 | key | action |
 |:---:|--------|
 | `space` / `→` | next effect |
 | `←` | previous effect |
-| `1` – `9` | jump to an effect |
+| `1` – `9`, `0` | jump to effects 1–10 |
+| `⇧1` – `⇧6` | jump to effects 11–16 |
 | `c` | cycle color preset |
-| `a` | auto-cycle effects on beats |
+| `a` | auto-cycle: off → in order → shuffle |
+| `f` | faint fade: dimmest pixels blend toward your real background |
 | `+` / `-` | sensitivity |
 | `h` or `?` | show / hide the status line (it takes one row while visible) |
 | `q` | quit |
@@ -182,6 +218,7 @@ and leaves empty cells on your terminal's native background.
 |--------|------|-------------------|
 | `palette` *(default)* | your theme | slots 4, 12, 5, 13, 1, 9, 7, 15 |
 | `moon` | truecolor | fixed violet → orchid → white gradient |
+| `trek` | truecolor | dark blue → blue → cyan → white (made for WARP) |
 | `ember` | your theme | slots 1, 9, 3, 11, 7, 15 |
 | `ice` | your theme | slots 4, 12, 6, 14, 7, 15 |
 | `mono` | your theme | slots 8, 7, 15 |
@@ -207,6 +244,7 @@ The screenshots here use a violet theme; in your terminal the colors come from y
 
 Every effect is a small class with a `draw(canvas, analyzer, dt, t)` method, so adding one is about
 thirty lines. Copy a simple one (`Halo` is a good start), add it to the `MODES` list, and it gets a key.
+An effect can also define `info()` to put a short readout in the status line (WARP uses it for the warp factor).
 
 ---
 
@@ -223,6 +261,14 @@ voidbloom --list-sources                                         # look for a *.
 voidbloom --source <that-monitor-name>
 ```
 Press `+` to raise the gain. Without `parec`, voidbloom exits and suggests `--demo`.
+</details>
+
+<details>
+<summary><b>"no audio signal" appears on screen</b></summary>
+
+voidbloom shows this when the capture source has been silent for six seconds, and
+"audio capture stopped" if `parec` exits. Play something, then run `voidbloom --list-sources`
+and pass the right monitor with `--source`.
 </details>
 
 <details>
@@ -249,8 +295,8 @@ Lower the frame rate: `voidbloom --fps 30`. Cost scales with window size.
 <details>
 <summary><b>Regenerating the screenshots</b></summary>
 
-`python3 tools/make_previews.py` re-renders `assets/banner.png`, `assets/preview.png`, and
-`assets/demo.gif` headlessly from the built-in demo track (needs numpy and Pillow).
+`python3 tools/make_previews.py` re-renders `assets/banner.png`, `assets/preview.png`, `assets/warp.png`
+and `assets/demo.gif` headlessly from the built-in demo track (needs numpy and Pillow).
 </details>
 
 ---
