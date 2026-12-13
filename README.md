@@ -31,7 +31,7 @@ terminal's own ANSI palette**, so it automatically matches whatever theme you ru
 - **Follows your theme**: uses palette slots, not hardcoded colors; empty cells keep your native background (and transparency)
 - **Full screen, nothing else**: the status bar is hidden by default
 - **Remembers you**: reopens on the last effect, color and gain you used
-- **Tells you when something's wrong**: an on-screen notice if no audio arrives or capture dies
+- **Tells you when something's wrong**: an on-screen notice if audio capture dies (silence stays clean)
 - **Beat-aware**: kicks fire shockwaves, lightning, bursts and flashes
 - **One file, two dependencies**: `python3` + `numpy`, plus `parec` for capture
 - **Fast**: only changed rows are redrawn, with run-length-encoded color spans
@@ -264,11 +264,10 @@ Press `+` to raise the gain. Without `parec`, voidbloom exits and suggests `--de
 </details>
 
 <details>
-<summary><b>"no audio signal" appears on screen</b></summary>
+<summary><b>"audio capture stopped" appears on screen</b></summary>
 
-voidbloom shows this when the capture source has been silent for six seconds, and
-"audio capture stopped" if `parec` exits. Play something, then run `voidbloom --list-sources`
-and pass the right monitor with `--source`.
+voidbloom shows this if `parec` exits. Run `voidbloom --list-sources`,
+pass the right monitor with `--source`, and start it again.
 </details>
 
 <details>

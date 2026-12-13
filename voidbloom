@@ -33,7 +33,7 @@ import time
 
 import numpy as np
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 RATE = 44100
 FFT_N = 2048
 NBANDS = 128
@@ -177,7 +177,6 @@ class Analyzer:
         self.beats = 0
         self.wave = np.zeros(1024, np.float32)
         self.wref = 0.1
-        self.silent = 0.0
 
     def resample(self, n):
         v = np.convolve(np.pad(self.v, 1, mode="edge"), (0.25, 0.5, 0.25), "valid")   # less jagged
@@ -185,7 +184,6 @@ class Analyzer:
 
     def update(self, dt, t):
         x = self.ring.latest(FFT_N)
-        self.silent = self.silent + dt if float(np.abs(x).max()) < 3e-4 else 0.0
         spec = np.abs(np.fft.rfft(x * self.win)) / (FFT_N / 4)
         cs = np.concatenate(([0.0], np.cumsum(spec)))
         mean = (cs[self.hi] - cs[self.lo]) / (self.hi - self.lo)
@@ -1300,11 +1298,8 @@ def run(args):
             np.minimum(cv.a, 1.0, out=cv.a)
 
             notice = ""
-            if src is not None:
-                if not src.alive():
-                    notice = "audio capture stopped (parec exited) - try: voidbloom --list-sources"
-                elif A.silent > 6.0:
-                    notice = "no audio signal - play something, or check: voidbloom --list-sources"
+            if src is not None and not src.alive():
+                notice = "audio capture stopped (parec exited) - try: voidbloom --list-sources"
             if had_notice and not notice:
                 rend.prev = None                          # repaint the row the message sat on
             had_notice = bool(notice)

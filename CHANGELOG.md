@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2
+
+**Changed**
+- removed the "no audio signal" message, so silence no longer covers the effects
+  (the notice for a stopped capture stays)
+
 ## 0.2.1
 
 **Fixed**
