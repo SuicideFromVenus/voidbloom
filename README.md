@@ -46,7 +46,7 @@ terminal's own ANSI palette**, so it automatically matches whatever theme you ru
 
 | key | effect | what it does |
 |:---:|--------|--------------|
-| `1` | **SPECTRE** | mirrored spectrum, lows meeting in the center, falling peak caps |
+| `1` | **SPECTRE** | mirrored spectrum, lows meeting in the center, peak caps that hang then drop |
 | `2` | **ECLIPSE** | a textured moon that swells on bass, with a spectrum ring and orbiting sparks |
 | `3` | **CINDERS** | embers rising off the spectrum, burst on the kick, drifting in turbulence |
 | `4` | **SLIPSTREAM** | hyperspace starfield; every kick punches the speed |
@@ -59,8 +59,8 @@ terminal's own ANSI palette**, so it automatically matches whatever theme you ru
 | `⇧1` | **SPIRO** | spirograph curves that morph to a new pattern on strong beats |
 | `⇧2` | **FIREWORKS** | every kick launches a shell; rings and spheres, treble adds glitter |
 | `⇧3` | **SKYLINE** | a neon city; windows light up with the spectrum, antennas blink |
-| `⇧4` | **RADAR** | a sweep that leaves the spectrum behind as fading blips; kicks send a ping |
-| `⇧5` | **WATERFALL** | a scrolling spectrogram rising out of the floor |
+| `⇧4` | **RADAR** | a glowing sweep that leaves the spectrum behind as fading blips; kicks send a ping |
+| `⇧5` | **WATERFALL** | a spectrogram pouring down from the top: newest sound first, lows in the middle |
 | `⇧6` | **WARP** | TNG-style warp drive: engage on a big beat, stars streak, drop out on quiet (see below) |
 
 (`⇧` is Shift, so `⇧1` is `!`, `⇧2` is `@` and so on, on a US keyboard layout. Any effect also works with `--mode <name>`; `voidbloom --list-modes` prints them all.)
@@ -75,6 +75,9 @@ fan and production sources, and how WARP uses it:
 - **Engaging is hidden behind a flash of light**, and the streaks get longer at higher warp.
 - **The music drives it.** A strong beat after a lull engages; a quiet stretch (about 1.6 s) drops you out; loudness sets the warp factor, shown in the status line (`h`) as `all stop`, `impulse` or `warp 8.6` on a TNG-style scale that never reaches 10.
 - **Colors.** TNG's streaks were short and rainbow-tinted. Try `voidbloom --mode warp --color trek` for a blue-to-white spectral ramp. It uses one ramp per effect, so it isn't a different hue on every streak; it follows your terminal theme by default.
+
+Not included: the exterior "rubber-band" stretch of the Enterprise-D leaving the frame, since that is a shot of a ship and this is a starfield. I also didn't find a source describing Voyager's warp visuals separately from TNG, so WARP treats them as the same era.
+
 <p align="center">
   <img src="assets/warp.png" alt="WARP going from all stop to engage, cruise, drop out" width="100%">
 </p>

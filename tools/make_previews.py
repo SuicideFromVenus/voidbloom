@@ -139,7 +139,7 @@ def warp():
 
 
 def gif(seconds_each=2.0, fps=15):
-    """One looping GIF cycling through all nine effects, exact-palette (tiny)."""
+    """One looping GIF cycling through all sixteen effects, exact-palette (tiny)."""
     W, H, S = 120, 72, 3
     r = vb.Renderer("palette")
     pal = [BG] + r.rgb

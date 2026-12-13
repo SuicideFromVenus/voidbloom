@@ -33,7 +33,7 @@ import time
 
 import numpy as np
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 RATE = 44100
 FFT_N = 2048
 NBANDS = 128
@@ -180,7 +180,8 @@ class Analyzer:
         self.silent = 0.0
 
     def resample(self, n):
-        return np.interp(np.linspace(0, self.nb - 1, n), np.arange(self.nb), self.v)
+        v = np.convolve(np.pad(self.v, 1, mode="edge"), (0.25, 0.5, 0.25), "valid")   # less jagged
+        return np.interp(np.linspace(0, self.nb - 1, n), np.arange(self.nb), v)
 
     def update(self, dt, t):
         x = self.ring.latest(FFT_N)
@@ -254,6 +255,10 @@ class Canvas:
         self.a[yi, xi] = np.maximum(self.a[yi, xi], v)
 
     def segs(self, x0, y0, x1, y1, v0, v1, n=10, glow=0.0):
+        if not len(x0):
+            return
+        longest = float(np.hypot(x1 - x0, y1 - y0).max())
+        n = max(n, min(int(longest) + 2, 256))          # enough samples that lines never dot
         t = np.linspace(0, 1, n, dtype=np.float32)[None, :]
         X = x0[:, None] + (x1 - x0)[:, None] * t
         Y = y0[:, None] + (y1 - y0)[:, None] * t
@@ -317,6 +322,7 @@ class Spectre(Mode):
 
     def reset(self):
         self.caps = np.zeros(self.W // 2 + 2, np.float32)
+        self.fall = np.zeros_like(self.caps)
 
     def draw(self, cv, A, dt, t):
         W, H = self.W, self.H
@@ -330,12 +336,18 @@ class Spectre(Mode):
         cols = x0 + 2 * np.arange(n)
         mask = fromb < hp[None, :]
         val = np.where(mask, 0.16 + 0.84 * (fromb / H) ** 0.9, 0)
-        val = np.minimum(val * (1 + 0.25 * A.beat_env), 1)
+        val = np.minimum(val * (1 + 0.15 * A.beat_env), 1)
+        tip = np.clip(hp[None, :] - fromb, 0, 1)         # partial top pixel
+        val = val * (0.45 + 0.55 * tip)
         sl = slice(x0, x0 + 2 * n, 2)
         cv.a[:, sl] = np.maximum(cv.a[:, sl], val)
-        self.caps[:n] = np.maximum(self.caps[:n] - dt * H * 0.35, hp)
+        self.fall[:n] += dt * H * 0.9                    # gravity: hang, then drop
+        self.caps[:n] -= self.fall[:n] * dt
+        hit = hp >= self.caps[:n]
+        self.caps[:n][hit] = hp[hit]
+        self.fall[:n][hit] = -H * 0.12
         capy = H - 1 - np.clip(self.caps[:n], 0, H - 1)
-        cv.plot(cols.astype(np.float32), capy, 1.0)
+        cv.plot(cols.astype(np.float32), capy, 0.85)
 
 
 class Eclipse(Mode):
@@ -361,11 +373,11 @@ class Eclipse(Mode):
         u = np.clip(((self.xx - cx) / (2 * R0) + 0.5) * 47, 0, 47).astype(int)
         w = np.clip(((self.yy - cy) / (2 * R0) + 0.5) * 47, 0, 47).astype(int)
         core = core * (0.50 + 0.38 * self.tex[w, u] + 0.20 * A.bass)
-        halo = np.exp(-np.clip(d - R0, 0, None) / (R0 * 0.55)) * 0.42 * (0.35 + A.level)
+        halo = np.exp(-np.clip(d - R0, 0, None) / (R0 * 0.32)) * 0.30 * (0.35 + A.level)
         halo = np.where(d > R0, halo, 0)
         cv.a = np.maximum(cv.a, core + halo)
 
-        ns = 60
+        ns = 44
         v = A.resample(ns)
         v = np.concatenate([v, v[::-1]])
         ang = np.arange(2 * ns) * (2 * math.pi / (2 * ns)) + t * 0.08
@@ -380,7 +392,7 @@ class Eclipse(Mode):
 
         P = self.parts
         if A.beat:
-            n = int(18 + 55 * A.beat)
+            n = int(10 + 30 * A.beat)
             a = rng.uniform(0, 2 * math.pi, n)
             sp = rng.uniform(25, 95, n) * (1 + A.beat)
             P.add(cx + np.cos(a) * r1, cy + np.sin(a) * r1,
@@ -393,7 +405,7 @@ class Eclipse(Mode):
                   np.cos(a) * sp - np.sin(a) * 12, np.sin(a) * sp + np.cos(a) * 12,
                   rng.uniform(1.0, 2.2, n))
         P.step(dt, drag=0.5)
-        P.draw(cv, glow=0.18)
+        P.draw(cv, glow=0.0)
 
 
 class Cinders(Mode):
@@ -408,7 +420,7 @@ class Cinders(Mode):
         P = self.parts
         nb = max(W // 2, 1)
         v = A.resample(nb)
-        emit = np.flatnonzero(rng.random(nb) < v ** 2.2 * dt * 20)
+        emit = np.flatnonzero(rng.random(nb) < v ** 2.2 * dt * 13)
         if len(emit):
             n = len(emit)
             x = emit * 2.0 + rng.random(n) * 2
@@ -416,15 +428,15 @@ class Cinders(Mode):
             P.add(x, np.full(n, H - 1.0), rng.normal(0, 7, n), -sp,
                   rng.uniform(0.8, 1.9, n))
         if A.beat:
-            n = int(60 * A.beat)
+            n = int(38 * A.beat)
             a = rng.normal(-math.pi / 2, 0.55, n)
             sp = rng.uniform(55, 175, n) * (0.6 + A.beat)
             P.add(W / 2 + rng.normal(0, W * 0.12, n), np.full(n, H - 1.0),
                   np.cos(a) * sp, np.sin(a) * sp, rng.uniform(1.0, 2.0, n))
         if len(P.p):
-            P.p[:, 2] += np.sin(P.p[:, 1] * 0.12 + t * 2.2) * dt * 26
+            P.p[:, 2] += np.sin(P.p[:, 1] * 0.08 + t * 1.6) * dt * 18
         P.step(dt, gy=38, drag=0.35)
-        P.draw(cv, gain=1.0, power=0.7, glow=0.18)
+        P.draw(cv, gain=1.0, power=0.9, glow=0.0)
 
 
 class Slipstream(Mode):
@@ -432,7 +444,7 @@ class Slipstream(Mode):
     decay = 0.62
 
     def reset(self):
-        n = 360
+        n = 260
         self.sx = rng.uniform(-1, 1, n).astype(np.float32)
         self.sy = rng.uniform(-1, 1, n).astype(np.float32)
         self.sz = rng.uniform(0.05, 1, n).astype(np.float32)
@@ -465,7 +477,7 @@ class Slipstream(Mode):
         if A.beat_env > 0.05:
             th = np.linspace(0, 2 * math.pi, 260, dtype=np.float32)
             r = min(W, H) * (0.10 + 0.25 * (1 - A.beat_env))
-            cv.plot(cx + np.cos(th) * r, cy + np.sin(th) * r, 0.7 * A.beat_env)
+            cv.plot(cx + np.cos(th) * r, cy + np.sin(th) * r, 0.35 * A.beat_env)
 
 
 class Stormfront(Mode):
@@ -505,7 +517,7 @@ class Stormfront(Mode):
         cloud = (0.5 + 0.5 * np.sin(xx * 0.09 + t * 0.35 + np.sin(yy * 0.21 + t * 0.5) * 1.5)) \
             * (0.5 + 0.5 * np.sin(yy * 0.17 - xx * 0.04 + t * 0.2)) \
             * (0.6 + 0.4 * np.sin(xx * 0.23 - t * 0.6 + yy * 0.11))
-        cloud = cloud ** 1.6
+        cloud = cloud ** 1.2
         fade = np.clip(1 - yy / top, 0, 1) ** 1.4
         cv.a[:top] = np.maximum(cv.a[:top], cloud * fade * (0.10 + 0.30 * A.bass + 0.12 * A.level))
 
@@ -517,11 +529,11 @@ class Stormfront(Mode):
             self.dy[out] = rng.uniform(-8, 0, k)
             self.dx[out] = rng.uniform(0, W * 1.3, k)
         self.dx %= W
-        vis = self.th < (0.22 + A.level * 0.9 + A.treb * 0.3)
+        vis = self.th < (0.14 + A.level * 0.6 + A.treb * 0.2)
         L = 3 + self.sp[vis] * 0.028
         x1, y1 = self.dx[vis], self.dy[vis]
-        cv.segs(x1 + L * 0.22, y1 - L, x1, y1, np.full(len(x1), 0.18, np.float32),
-                0.30 + self.sp[vis] / 520, n=5)
+        cv.segs(x1 + L * 0.22, y1 - L, x1, y1, np.full(len(x1), 0.08, np.float32),
+                0.18 + self.sp[vis] / 520, n=5)
 
         if A.beat > 0.5 and t - self.last_bolt > 0.7 and rng.random() < 0.75:
             self.bolt, self.bolt_life, self.flash = self.make_bolt(), 1.0, 1.0
@@ -530,14 +542,14 @@ class Stormfront(Mode):
         self.bolt_life *= math.exp(-dt / 0.20)
         if self.bolt is not None and self.bolt_life > 0.04:
             b = self.bolt
-            cv.plot(b[:, 0], b[:, 1], min(1.0, self.bolt_life * 1.1), glow=0.45)
+            cv.plot(b[:, 0], b[:, 1], min(1.0, self.bolt_life * 1.1), glow=0.25)
         if self.flash > 0.03:
-            cv.a = np.maximum(cv.a, self.flash * 0.26)
+            cv.a = np.maximum(cv.a, self.flash * 0.14)
 
 
 class Halo(Mode):
     name = "HALO"
-    decay = 0.84
+    decay = 0.66
 
     def draw(self, cv, A, dt, t):
         W, H = self.W, self.H
@@ -545,18 +557,18 @@ class Halo(Mode):
         R0 = min(W, H) * 0.30 * (1 + 0.14 * A.bass + 0.10 * A.beat_env)
         N = 720
         w = np.interp(np.linspace(0, 1023, N), np.arange(1024), A.wave)
-        w = np.convolve(w, np.ones(5) / 5, mode="same")
+        w = np.convolve(np.pad(w, 7, mode="wrap"), np.hanning(15) / np.hanning(15).sum(), "valid")
         th = np.linspace(0, 2 * math.pi, N, dtype=np.float32) + t * 0.15
-        r = R0 * (1 + 0.55 * np.clip(w, -1.2, 1.2))
+        r = R0 * (1 + 0.36 * np.clip(w, -1.2, 1.2))
         inten = np.clip(0.50 + 0.55 * np.abs(w) + 0.25 * A.beat_env, 0, 1)
-        cv.plot(cx + np.cos(th) * r, cy + np.sin(th) * r, inten, glow=0.4)
+        cv.plot(cx + np.cos(th) * r, cy + np.sin(th) * r, inten, glow=0.15)
 
         v = A.resample(90)
         v = np.concatenate([v, v[::-1]])
         v2 = np.interp(np.linspace(0, len(v) - 1, N), np.arange(len(v)), v)
         th2 = np.linspace(0, 2 * math.pi, N, dtype=np.float32) - t * 0.25
         r2 = R0 * 0.45 * (1 + 1.2 * v2)
-        cv.plot(cx + np.cos(th2) * r2, cy + np.sin(th2) * r2, 0.35 + 0.65 * v2, glow=0.3)
+        cv.plot(cx + np.cos(th2) * r2, cy + np.sin(th2) * r2, 0.35 + 0.65 * v2, glow=0.0)
 
         d = np.hypot(self.xx - cx, self.yy - cy)
         rc = R0 * 0.10 * (1 + 1.4 * A.bass + A.beat_env)
@@ -586,7 +598,7 @@ class Aurora(Mode):
             d = yy - edge[None, :]
             inten = np.where(d >= 0, np.exp(-d / (length[None, :] * 0.5 + 1e-3)),
                              np.exp(d / (H * 0.025)))
-            shimmer = 0.62 + 0.38 * np.sin(x * 0.85 + t * 2.6 + np.sin(x * 0.13 + t * 0.4) * 4.0)
+            shimmer = 0.78 + 0.22 * np.sin(x * 0.45 + t * 1.5 + np.sin(x * 0.07 + t * 0.3) * 3.0)
             inten = inten * shimmer[None, :] * gain \
                 * (0.30 + 0.55 * A.level + 0.35 * A.beat_env + 0.35 * v[None, :])
             cv.a = np.maximum(cv.a, np.clip(inten, 0, 1))
@@ -626,7 +638,7 @@ class Vortex(Mode):
         bright = (0.25 + 0.75 * b) * (1 - 0.55 * self.rn)
         if self.shock >= 0:
             bright = bright + np.exp(-((self.rn - self.shock) / 0.06) ** 2) * 0.8
-        cv.plot(x, y, np.clip(bright, 0, 1), glow=0.30)
+        cv.plot(x, y, np.clip(bright, 0, 1), glow=0.12)
         d = np.hypot(self.xx - cx, (self.yy - cy) / 0.58)
         rc = R * 0.05 * (1 + 2.0 * A.bass + A.beat_env)
         cv.a = np.maximum(cv.a, np.clip((rc - d) / 2 + 0.5, 0, 1) * (0.6 + 0.4 * A.beat_env))
@@ -666,12 +678,12 @@ class Datafall(Mode):
             L = self.ln[idx] * (0.8 + v[idx] * 1.2)
             cv.segs(xs, h - L, xs, h, np.full(len(idx), 0.04, np.float32),
                     np.full(len(idx), 0.85, np.float32), n=56)
-            cv.plot(xs, h, 1.0, glow=0.35)
+            cv.plot(xs, h, 1.0)
 
 
 class Wormhole(Mode):
     name = "WORMHOLE"
-    decay = 0.66
+    decay = 0.45
 
     def reset(self):
         self.z0 = 0.0
@@ -686,30 +698,30 @@ class Wormhole(Mode):
         self.z0 = (self.z0 + (0.28 + A.level * 0.9 + A.beat_env * 1.5) * dt) % 1.0
         self.twist += dt * (0.18 + A.mid * 1.1)
         vang = np.interp(self.ang * (A.nb - 1), np.arange(A.nb), A.v)
-        nring = 14
+        nring = 11
         for k in range(nring):
             f = (k + self.z0) / nring
             depth = f ** 2.3
             r = 2 + R * depth
-            wob = 1 + 0.30 * A.bass * np.sin(self.th * 3 + self.twist * 2.0 + k * 0.7)
-            bul = 1 + 0.55 * vang * depth
+            wob = 1 + 0.16 * A.bass * np.sin(self.th * 3 + self.twist * 2.0 + k * 0.7)
+            bul = 1 + 0.38 * vang * depth
             a = self.th + self.twist * (1.2 - f)
             x = cx + np.cos(a) * r * wob * bul
             y = cy + np.sin(a) * r * wob * bul
             inten = min(1.0, 0.16 + 0.95 * depth ** 0.55 + 0.35 * A.beat_env * (1 - depth))
-            cv.plot(x, y, inten, glow=0.3 if depth > 0.25 else 0.0)
-        s = np.linspace(0.02, 1.0, 60, dtype=np.float32)
+            cv.plot(x, y, inten, glow=0.12 if depth > 0.4 else 0.0)
+        s = np.linspace(0.02, 1.0, 240, dtype=np.float32)
         for j in range(6):
             aa = j * math.pi / 3 + self.twist * 0.9 + s * 1.1
             rr = 2 + R * s ** 2.3
-            cv.plot(cx + np.cos(aa) * rr, cy + np.sin(aa) * rr, 0.12 + 0.5 * s ** 0.8)
+            cv.plot(cx + np.cos(aa) * rr, cy + np.sin(aa) * rr, 0.08 + 0.22 * s ** 0.8)
         d = np.hypot(self.xx - cx, self.yy - cy)
         cv.a = np.maximum(cv.a, np.clip((2 + 3 * A.bass - d) / 2 + 0.5, 0, 1) * 0.8)
 
 
 class Spiro(Mode):
     name = "SPIRO"
-    decay = 0.80
+    decay = 0.62
 
     def reset(self):
         self.k = 3
@@ -734,15 +746,15 @@ class Spiro(Mode):
         self.rot += dt * (0.12 + A.level * 0.8)
         th = np.linspace(0, 2 * math.pi, 2200)
         inten = 0.35 + 0.65 * (0.5 + 0.5 * np.sin(th * 3 + t * 2))
-        for scale, spin, kk, gl in ((1.0, 1.0, self.k, 0.35), (0.55, -1.6, self.k + 1, 0.0)):
+        for scale, spin, kk, gl in ((1.0, 1.0, self.k, 0.15), (0.55, -1.6, self.k + 1, 0.0)):
             z = np.exp(1j * (th + self.rot * spin)) + self.b * np.exp(1j * (kk * th - self.rot * 2.0 * spin))
             sc = m * 0.46 * scale * (1 + 0.12 * A.bass) / (1 + self.b + 1e-3)
-            cv.plot(cx + z.real * sc, cy + z.imag * sc, inten * (1.0 if gl else 0.75), glow=gl)
+            cv.plot(cx + z.real * sc, cy + z.imag * sc, inten * (1.0 if gl else 0.55), glow=gl)
 
 
 class Fireworks(Mode):
     name = "FIREWORKS"
-    decay = 0.84
+    decay = 0.78
 
     def reset(self):
         self.rk = np.zeros((0, 5), np.float32)       # x, y, vx, vy, target_y
@@ -781,7 +793,7 @@ class Fireworks(Mode):
                 cv.plot(np.array([x]), np.array([y]), 1.0, glow=0.6)
             self.rk = rk[~boom & (rk[:, 1] > -10)]
         self.sparks.step(dt, gy=0.12 * m, drag=1.15)
-        self.sparks.draw(cv, gain=1.0, power=0.6, glow=0.22)
+        self.sparks.draw(cv, gain=1.0, power=0.9, glow=0.0)
 
 
 class Skyline(Mode):
@@ -818,11 +830,11 @@ class Skyline(Mode):
         mx, my, rm = W * 0.74, H * 0.26, min(W, H) * 0.12 * (1 + 0.1 * A.bass)
         d = np.hypot(self.xx - mx, self.yy - my)
         moon = np.clip((rm - d) / 2 + 0.5, 0, 1) * 0.30 \
-            + np.where(d > rm, np.exp(-np.clip(d - rm, 0, None) / (rm * 0.5)) * 0.10, 0)
+            + np.where(d > rm, np.exp(-np.clip(d - rm, 0, None) / (rm * 0.3)) * 0.10, 0)
         cv.a = np.maximum(cv.a, moon)
         if len(self.wx):
             v = A.v[self.band]
-            lit = v * 1.5 + 0.2 + 0.25 * A.beat_env + 0.06 * rng.standard_normal(len(v)) > self.thr
+            lit = v * 1.5 + 0.2 + 0.18 * A.beat_env + 0.04 * np.sin(t * 0.9 + self.wx * 1.7 + self.wy) > self.thr
             wi = 0.45 + 0.55 * np.clip(v[lit], 0, 1)
             for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
                 cv.plot(self.wx[lit] + dx, self.wy[lit] + dy, wi)
@@ -833,11 +845,12 @@ class Skyline(Mode):
 
 class Radar(Mode):
     name = "RADAR"
-    decay = 0.975
+    decay = 0.0          # the frame is rebuilt each time; blips keep their own layer
 
     def reset(self):
         self.ang = 0.0
         self.ping = -1.0
+        self.hits = Canvas(self.W, self.H)
 
     def draw(self, cv, A, dt, t):
         W, H = self.W, self.H
@@ -846,25 +859,26 @@ class Radar(Mode):
         a0 = self.ang
         a1 = a0 + (1.1 + A.level * 1.7) * dt
         self.ang = a1 % (2 * math.pi)
-        n = max(2, int((a1 - a0) * R * 0.8))
-        phi = np.linspace(a0, a1, n, dtype=np.float32)
+        phi = np.linspace(a0, a1, max(2, int((a1 - a0) * R)), dtype=np.float32)
         mir = np.abs((phi % (2 * math.pi)) - math.pi) / math.pi
         vv = np.interp(mir * (A.nb - 1), np.arange(A.nb), A.v).astype(np.float32)
-        rr = R * (0.14 + 0.86 * vv ** 2.4)
-        c, s = np.cos(phi), np.sin(phi)
-        keep = vv > 0.24                                              # only real peaks leave a blip
-        c, s, rr, vv = c[keep], s[keep], rr[keep], vv[keep]
-        if len(vv):
-            r0 = np.maximum(rr - 4.0, R * 0.12).astype(np.float32)    # short tail behind each blip
-            cv.segs(cx + c * r0, cy + s * r0, cx + c * rr, cy + s * rr,
-                    np.full(len(vv), 0.10, np.float32), 0.30 + 0.60 * vv, n=5)
-            cv.plot(cx + c * rr, cy + s * rr, 0.40 + 0.60 * vv, glow=0.35)
-        cv.segs(np.array([cx]), np.array([cy]), np.array([cx + math.cos(a1) * R]),
-                np.array([cy + math.sin(a1) * R]), np.array([0.3], np.float32),
-                np.array([1.0], np.float32), n=int(R) + 2)
-        th = np.linspace(0, 2 * math.pi, 300, dtype=np.float32)
+        keep = vv > 0.3                                  # only real peaks leave a blip
+        rr = R * (0.14 + 0.86 * vv[keep] ** 2.4)
+        self.hits.fade(0.991, dt)
+        self.hits.plot(cx + np.cos(phi[keep]) * rr, cy + np.sin(phi[keep]) * rr,
+                       0.45 + 0.55 * vv[keep], glow=0.5)
+
+        d = np.hypot(self.xx - cx, self.yy - cy)
+        behind = (self.ang - np.arctan2(self.yy - cy, self.xx - cx)) % (2 * math.pi)
+        wedge = np.where(d <= R, np.exp(-behind / 0.45) * 0.42, 0)
+        cv.a = np.maximum(cv.a, np.maximum(wedge, self.hits.a))
+
+        th = np.linspace(0, 2 * math.pi, max(300, int(R * 7)), dtype=np.float32)
         for f in (0.35, 0.7, 1.0):
             cv.plot(cx + np.cos(th) * R * f, cy + np.sin(th) * R * f, 0.16)
+        cv.segs(np.array([cx]), np.array([cy]), np.array([cx + math.cos(a1) * R]),
+                np.array([cy + math.sin(a1) * R]), np.array([0.3], np.float32),
+                np.array([0.9], np.float32))
         if A.beat:
             self.ping = 0.0
         if self.ping >= 0:
@@ -873,12 +887,12 @@ class Radar(Mode):
                 self.ping = -1.0
             else:
                 cv.plot(cx + np.cos(th) * R * self.ping, cy + np.sin(th) * R * self.ping,
-                        0.7 * (1 - self.ping))
+                        0.55 * (1 - self.ping))
 
 
 class Waterfall(Mode):
     name = "WATERFALL"
-    decay = 0.985
+    decay = 1.0          # rows age as they fall, so the look doesn't depend on fps
 
     def reset(self):
         self.acc = 0.0
@@ -889,13 +903,13 @@ class Waterfall(Mode):
         steps = min(int(self.acc), 6)
         self.acc -= int(self.acc)
         if steps:
-            cv.a[:-steps] = cv.a[steps:].copy()
+            cv.a[steps:] = cv.a[:-steps] * 0.99 ** steps   # older rows move down
             half = A.resample(max(W // 2, 1))
             row = np.concatenate([half[::-1], half])
             row = np.pad(row, (0, max(W - len(row), 0)), mode="edge")[:W]
-            row = np.clip((row - 0.20) / 0.80, 0, 1) ** 1.3 * (1 + 0.4 * A.beat_env)
+            row = np.clip((row - 0.20) / 0.80, 0, 1) ** 1.3 * (1 + 0.25 * A.beat_env)
             row = np.clip(row, 0, 1)
-            cv.a[-steps:] = row[None, :]
+            cv.a[:steps] = row[None, :]                      # newest at the top
 
 
 class Warp(Mode):
@@ -912,7 +926,7 @@ class Warp(Mode):
     decay = 0.50
 
     def reset(self):
-        n = 520
+        n = 440
         self.ang = rng.uniform(0, 2 * math.pi, n).astype(np.float32)
         self.r = (np.sqrt(rng.random(n)) * 0.97 + 0.015).astype(np.float32)   # uniform over the screen
         self.lum = rng.uniform(0.55, 1.0, n).astype(np.float32)
@@ -972,12 +986,13 @@ class Warp(Mode):
         if w > 0:                                   # radial streaks, longer at higher warp
             c, sn = np.cos(self.ang), np.sin(self.ang)
             bright = np.clip((0.30 + 0.80 * self.r ** 0.5) * self.lum, 0, 1) * fade_in
+            bright = bright * np.clip(self.r / 0.16, 0, 1)      # keep the vanishing point clear
             s_ = 2.4 * w ** 1.4
             r_back = self.r / (1 + s_ * (0.35 + 3.0 * self.r))
             cv.segs(cx + c * r_back * R, cy + sn * r_back * R, cx + c * self.r * R, cy + sn * self.r * R,
                     bright * 0.22, bright, n=4 + int(14 * min(w, 1.0)))
         if self.flash > 0.03:                       # the flash that hides the jump
-            cv.a = np.maximum(cv.a, self.flash * 0.5)
+            cv.a = np.maximum(cv.a, self.flash * 0.35)
 
 
 MODES = [Spectre, Eclipse, Cinders, Slipstream, Stormfront, Halo,
@@ -1011,7 +1026,7 @@ PREVIEW_ANSI = {1: "#e060f0", 3: "#b79ad0", 4: "#5b3bd0", 5: "#9a4de0", 6: "#988
                 7: "#d9c9ec", 8: "#36264b", 9: "#f59cf8", 11: "#e6bcff", 12: "#8b6df5",
                 13: "#c070f0", 14: "#c4b4d8", 15: "#f5e6ff"}
 
-THRESH = 0.035
+THRESH = 0.07        # below this a pixel is empty, so trails end cleanly
 
 
 def hex2rgb(h):

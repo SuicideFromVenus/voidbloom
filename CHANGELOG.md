@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+**Fixed**
+- WATERFALL was upside down: it now falls from the top, with older sound moving down
+
+**Refined**
+- all effects: cleaner trail endings, continuous lines, a smoother spectrum
+- less clutter: fewer cross-shaped glows, fewer particles, softer flashes and halos
+- SPECTRE peak caps hang then drop; SKYLINE windows no longer flicker randomly
+- RADAR has a solid fading sweep in place of the hatched disk; WARP keeps its center clear
+
 ## 0.2.0
 
 **New effects (7):** WORMHOLE, SPIRO, FIREWORKS, SKYLINE, RADAR, WATERFALL and WARP
